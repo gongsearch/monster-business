@@ -8,19 +8,19 @@ decrypted here, never on our server. Treat the key like a password.
 
 ## Build
 
-Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.2.0'`):
+Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.3.0'`):
 
 ```xml
 <dependency>
   <groupId>monster.mycontact</groupId>
   <artifactId>monster-business</artifactId>
-  <version>1.2.0</version>
+  <version>1.3.0</version>
 </dependency>
 ```
 
 From the sources:
 
-    ./gradlew build      # tests, build/libs/monster-business-1.2.0.jar, and -all.jar: the command line with everything in it
+    ./gradlew build      # tests, build/libs/monster-business-1.3.0.jar, and -all.jar: the command line with everything in it
 
 ## Use from Java
 
@@ -39,15 +39,31 @@ try (MonsterBusiness monster = MonsterBusiness.login(System.getenv("MONSTER_API_
     for (Removal r : pull.getRemoved()) {
         // r.getUserId() stopped sharing: delete their data unless the law requires you to keep them
     }
+    for (Withdrawn w : pull.getWithdrawn()) {
+        // w.getUserId() withdrew one value: w.getKind() (m, p, a, e, n) and w.getId(); w.getAddress() for a replaced
+        // individual address. Delete it within the agreed time (business terms, clause 3.1).
+    }
 }
 ```
 
 `pull()` returns all current customers each time. A customer who stops sharing appears in `removed`; the pull confirms
 the notice into the customer's own sharing log at its end, after the customers were read. An error before that leaves
 the notice for the next pull, and one that cannot be confirmed now comes again, so handle removals idempotently. To lose
-none even if your program stops right after the pull: `pull(false)`, store `getRemoved()`, then
-`confirmRemovals(pull.getRemoved())`. A customer whose data do not check out (a key not signed by the customer, a view
+none even if your program stops right after the pull: `pull(false)`, store the result, then `confirmRemovals(pull)`
+(it also saves the state for withdrawn values, below). A customer whose data do not check out (a key not signed by the customer, a view
 that does not open) is listed with `contact` null; the others are not affected.
+
+**Withdrawn values (1.3.0):** a customer can take a single value out of what your company sees, or give you a new
+individual mail address. The business terms (clause 3.1) then ask you to delete that value (the old address) within the
+agreed time. A pull returns full cards, so the library compares each pull with the previous one and lists the
+difference in `getWithdrawn()`: `{userId, kind, id, reason, address?, at}`, `reason` `removed` or `replaced` (with the
+old `address`). A customer whose card is unavailable, or who stopped sharing (`removed`), reports nothing here. The
+library keeps a small state for this (per customer only entry ids, name-part letters and individual addresses, never the
+cards), saved at the end of the pull. By default it is kept in the state directory (`$MONSTER_STATE_DIR`, else
+`$XDG_STATE_HOME/monster-business`, else `~/.local/state/monster-business`), so it survives restarts; choose another
+with `monster.setWithdrawalState(new FileMarks(dir))`. `Withdrawals.MemoryStore()` only on purpose: then the first pull
+after a restart reports nothing. With `pull(false)`, `confirmRemovals(pull)` saves it, after you stored the result; until then the same
+values come again. `Withdrawals.withdrawn(previousState, pullJson)` is the comparison on its own (PROTOCOL.md §8.1).
 
 `getVerified()` counts only attestations the server signed for that customer's own account (statements of version 2),
 checked against the attestation key built into the library. For a key rotation: `login(key, server, attestationKeys)`
@@ -62,11 +78,11 @@ yet is left out of the card.
 
 ## Command line
 
-    MONSTER_API_KEY=mcm_… java -jar monster-business-1.2.0-all.jar pull [--out customers.json] [--state DIR]
+    MONSTER_API_KEY=mcm_… java -jar monster-business-1.3.0-all.jar pull [--out customers.json] [--state DIR]
 
-prints `{at, customers, removed}` as JSON, the same as the Python package; the removals are confirmed after the output
-is written. `--state` is where the list's rollback mark is kept: the client notices if the server ever
-hands out an older copy of the list. The default is `$MONSTER_STATE_DIR` or `~/.local/state/monster-business`.
+prints `{at, customers, removed, withdrawn}` as JSON, the same as the Python package; the removals are confirmed, and the
+state for withdrawn values saved, after the output is written. `--state` is where the list's rollback mark and that
+state are kept: the client notices if the server ever hands out an older copy of the list. The default is `$MONSTER_STATE_DIR` or `~/.local/state/monster-business`.
 
 ## Docker: the bridge
 
@@ -77,20 +93,21 @@ plain JSON on the company's own network. The data never reach mycontact.monster 
     #   MONSTER_API_KEY=mcm_…
     #   MONSTER_BRIDGE_TOKEN=<at least 32 random characters>
     docker run -d --name monster-bridge -p 127.0.0.1:8080:8080 -v monster-bridge:/data \
-      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.2.0
+      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.3.0
 
 The key and token go in a file, not on the command line, where they would end up in your shell history and in the
 process list.
 
-The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.2.0`).
+The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.3.0`).
 
 Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`:
 
 | Call | Answer |
 |---|---|
-| `POST /pull` | pulls now: `{at, customers, removed}` |
+| `POST /pull` | pulls now: `{at, customers, removed, withdrawn}` |
 | `GET /customers` | the result of the last pull (pulls first if there was none) |
 | `GET /removed?after=n` | the removal log from entry n on: `{entries: [{n, userId, ref, at}], last}` |
+| `GET /withdrawn?after=n` | the log of withdrawn values from entry n on: `{entries: [{n, userId, kind, id, reason, address?, at}], last}` |
 | `GET /usage` | the metering counters |
 | `GET /health` | `{ok, version}`, without the token |
 
@@ -98,12 +115,15 @@ Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`
 - **Removals** come in the answer of `/pull`. The bridge first writes them into its log in the volume `/data` (synced
   to disk) and only then confirms them to the customers, so a caller that missed an answer fetches them with
   `/removed?after=<last n it handled>`. A removal that could not be confirmed comes again, but is logged once.
-- **The volume** also keeps the list's rollback mark. Keep it.
+- **Withdrawn values** (PROTOCOL.md §8.1) come in the answer of `/pull` too and go into their own log in `/data` first;
+  only then is the state saved that the next pull compares with. Fetch missed ones with `/withdrawn?after=<last n>`.
+  Delete each value within the agreed time (business terms, clause 3.1).
+- **The volume** also keeps the list's rollback mark and the state for withdrawn values. Keep it.
 - **Errors:** the server's answers come through with their status, e.g. 402 `credit_low` while the prepaid credit is
   overdrawn.
 - **No TLS of its own:** run it on a private network or behind your reverse proxy, never reachable from the internet.
 - **Your webhook** (§9 of PROTOCOL.md) goes to your own system, which then calls `POST /pull`.
-- **Without Docker:** `java -jar monster-business-1.2.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
+- **Without Docker:** `java -jar monster-business-1.3.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
   same. It listens on 127.0.0.1 unless `--host` or `MONSTER_BRIDGE_HOST` says otherwise (the image sets 0.0.0.0 inside
   its container). The state directory is created readable by you only (700).
 

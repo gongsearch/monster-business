@@ -3,6 +3,7 @@ package monster.mycontact.business
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import monster.mycontact.android.api.ApiException
+import monster.mycontact.android.e2e.Json
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -22,11 +23,14 @@ import java.util.concurrent.Executors
  * serves the decrypted data as plain JSON to the company's own systems on its own network. The data never reach
  * mycontact.monster in the clear. Every call except /health needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`.
  *
- * - `POST /pull`: pulls now and answers the result ({at, customers, removed}); removals go into the removal log first
- *   and are confirmed to the customers only after that.
+ * - `POST /pull`: pulls now and answers the result ({at, customers, removed, withdrawn}); removals and withdrawn values
+ *   go into their logs first; only after that are the removals confirmed to the customers and the state for withdrawn
+ *   values saved.
  * - `GET /customers`: the result of the last pull (pulls first if there was none).
  * - `GET /removed?after=<n>`: the removal log from entry n on ({entries: [{n, userId, ref, at}], last}); kept in the
  *   state directory, so no removal is lost if a caller misses a pull's answer.
+ * - `GET /withdrawn?after=<n>`: the log of withdrawn values (PROTOCOL.md §8.1) from entry n on ({entries: [{n, userId,
+ *   kind, id, reason, address?, at}], last}), kept the same way.
  * - `GET /usage`: the metering counters. `GET /health`: {ok, version}, without the token.
  *
  * No TLS of its own: put it on a private network or behind your reverse proxy, never on the internet. Without Docker it
@@ -39,6 +43,7 @@ class Bridge(
     private val state: File,
 ) {
     private val removedLog = File(state, "removed.jsonl")
+    private val withdrawnLog = File(state, "withdrawn.jsonl")
     private var client: MonsterBusiness? = null
     private var last: JSONObject? = null
     private val lock = Any()
@@ -69,7 +74,8 @@ class Bridge(
             when {
                 path == "/pull" && method == "POST" -> send(ex, 200, pull())
                 path == "/customers" && method == "GET" -> send(ex, 200, synchronized(lock) { last } ?: pull())
-                path == "/removed" && method == "GET" -> send(ex, 200, removed(query(ex)["after"]?.toLongOrNull() ?: 0))
+                path == "/removed" && method == "GET" -> send(ex, 200, page(removedLog, query(ex)["after"]?.toLongOrNull() ?: 0))
+                path == "/withdrawn" && method == "GET" -> send(ex, 200, page(withdrawnLog, query(ex)["after"]?.toLongOrNull() ?: 0))
                 path == "/usage" && method == "GET" -> send(ex, 200, withClient { it.usage() })
                 else -> send(ex, 404, JSONObject().put("error", "not_found"))
             }
@@ -96,51 +102,53 @@ class Bridge(
 
     /** Runs with a logged-in client; logs in again once if the session ended (401). */
     private fun <T> withClient(action: (MonsterBusiness) -> T): T = synchronized(lock) {
-        val c = client ?: MonsterBusiness.login(apiKey, server).also { client = it }
+        val c = client ?: login().also { client = it }
         try {
             action(c)
         } catch (e: ApiException) {
             if (e.status != 401) throw e
             client = null
-            action(MonsterBusiness.login(apiKey, server).also { client = it })
+            action(login().also { client = it })
         }
     }
 
+    /** The state for withdrawn values is kept in the state directory, whatever store the rollback mark uses. */
+    private fun login(): MonsterBusiness = MonsterBusiness.login(apiKey, server).also { it.withdrawalState = FileMarks(state) }
+
     /**
-     * Pulls, writes the removals into the removal log (synced to disk), and only then confirms them to the customers:
-     * a removal is never confirmed before it is safe here. One that is not confirmed comes again with the next pull
-     * and is not logged twice.
+     * Pulls, writes the removals and the withdrawn values into their logs (synced to disk), and only then confirms the
+     * removals to the customers and saves the state for withdrawn values: nothing is confirmed before it is safe here.
+     * A removal that is not confirmed comes again with the next pull and is not logged twice; withdrawn values come
+     * again (and are logged again, with that pull's time) only if the state could not be saved.
      */
     private fun pull(): JSONObject = withClient { c ->
         val pull = c.pull(false)
         val result = pull.toJson()
-        append(pull.removed)
-        if (pull.removed.isNotEmpty()) {
-            try {
-                c.confirmRemovals(pull.removed)
-            } catch (e: ApiException) {
-                if (e.status == 401) throw e // logs in again and pulls once more (the log has them already)
-                System.err.println("monster-business bridge: removals not confirmed yet: " + (e.message ?: e.toString()))
-            } catch (e: Exception) {
-                System.err.println("monster-business bridge: removals not confirmed yet: " + (e.message ?: e.toString()))
-            }
+        append(removedLog, pull.removed.map { it.toJson() }) { e -> e.optString("userId") + "\u0000" + e.optString("at") + "\u0000" + e.optString("ref") }
+        // the same value of the same pull only once (the time differs from pull to pull)
+        append(withdrawnLog, pull.withdrawn.map { it.toJson() }) { e -> Json.canonical(JSONObject(e.toString()).also { it.remove("n") }) }
+        try {
+            c.confirmRemovals(pull)
+        } catch (e: ApiException) {
+            if (e.status == 401) throw e // logs in again and pulls once more (the logs have them already)
+            System.err.println("monster-business bridge: not confirmed yet: " + (e.message ?: e.toString()))
+        } catch (e: Exception) {
+            System.err.println("monster-business bridge: not confirmed yet: " + (e.message ?: e.toString()))
         }
         last = result
         result
     }
 
-    // ------------------------------------------------------------------ the removal log
+    // ------------------------------------------------------------------ the logs (removals, withdrawn values)
 
-    private fun same(e: JSONObject) = e.optString("userId") + "\u0000" + e.optString("at") + "\u0000" + e.optString("ref")
-
-    private fun append(removed: List<Removal>) {
-        if (removed.isEmpty()) return
-        val all = entries()
+    /** Appends [items] with the next numbers n, skipping those whose [same] key is in the log already. */
+    private fun append(log: File, items: List<JSONObject>, same: (JSONObject) -> String) {
+        if (items.isEmpty()) return
+        val all = entries(log)
         val seen = all.map { same(it) }.toMutableSet()
         var n = all.maxOfOrNull { it.optLong("n") } ?: 0
         val lines = StringBuilder()
-        for (r in removed) {
-            val e = r.toJson()
+        for (e in items) {
             if (!seen.add(same(e))) continue
             lines.append(e.put("n", ++n).toString()).append('\n')
         }
@@ -148,9 +156,9 @@ class Bridge(
         // mode 600, appended and synced; never through a symbolic link
         val options = setOf(StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND, StandardOpenOption.SYNC, LinkOption.NOFOLLOW_LINKS)
         val channel = try {
-            Files.newByteChannel(removedLog.toPath(), options, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+            Files.newByteChannel(log.toPath(), options, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
         } catch (_: UnsupportedOperationException) {
-            Files.newByteChannel(removedLog.toPath(), options)
+            Files.newByteChannel(log.toPath(), options)
         }
         channel.use { ch ->
             val buffer = ByteBuffer.wrap(lines.toString().toByteArray(Charsets.UTF_8))
@@ -159,9 +167,9 @@ class Bridge(
     }
 
     /** The log's entries; a damaged line is skipped (and reported), it does not stop the others. */
-    private fun entries(): List<JSONObject> {
+    private fun entries(log: File): List<JSONObject> {
         val bytes = try {
-            Files.newByteChannel(removedLog.toPath(), setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { ch ->
+            Files.newByteChannel(log.toPath(), setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { ch ->
                 Channels.newInputStream(ch).readAllBytes()
             }
         } catch (_: NoSuchFileException) {
@@ -176,7 +184,7 @@ class Bridge(
                 null
             }
             if (e == null || e.opt("n") !is Number) {
-                System.err.println("monster-business bridge: a damaged line in ${removedLog.name} is skipped")
+                System.err.println("monster-business bridge: a damaged line in ${log.name} is skipped")
                 continue
             }
             out.add(e)
@@ -184,8 +192,8 @@ class Bridge(
         return out
     }
 
-    private fun removed(after: Long): JSONObject = synchronized(lock) {
-        val all = entries()
+    private fun page(log: File, after: Long): JSONObject = synchronized(lock) {
+        val all = entries(log)
         JSONObject().put("entries", JSONArray(all.filter { it.optLong("n") > after })).put("last", all.maxOfOrNull { it.optLong("n") } ?: 0)
     }
 

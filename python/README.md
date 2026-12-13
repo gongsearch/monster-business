@@ -15,9 +15,9 @@ pip install mycontact-monster-business      # or, from this directory: pip insta
 MONSTER_API_KEY=mcm_… monster-business pull --out customers.json
 ```
 
-- `pull` prints `{at, customers, removed}` as JSON, the same as the Java command line. `--out` writes it to a file
-  readable only by you.
-- `--state DIR` is where the list's rollback mark is kept. The default is `$MONSTER_STATE_DIR` or
+- `pull` prints `{at, customers, removed, withdrawn}` as JSON, the same as the Java command line. `--out` writes it to
+  a file readable only by you.
+- `--state DIR` is where the list's rollback mark and the state for withdrawn values are kept. The default is `$MONSTER_STATE_DIR` or
   `~/.local/state/monster-business`. The mark lets the client notice if the server ever hands out an older copy of your
   connection list.
 - `MONSTER_URL` selects another server (development).
@@ -37,14 +37,27 @@ with MonsterBusiness.login(os.environ["MONSTER_API_KEY"], marks=FileMarks("/var/
             print(f.type, f.status, f.verified)  # verified: 0 none, 1 mail confirmed, 2 eID or VAT register
     for r in pull.removed:
         print("delete", r.user_id, r.ref)    # unless the law requires keeping the data
+    for w in pull.withdrawn:                 # {userId, kind, id, reason, address?, at}
+        print("delete", w["userId"], w["kind"], w["id"], w.get("address"))
 ```
 
 **What to know:**
 - **Removals:** a pull returns every removal not confirmed yet and confirms them to the customers at its end, after
   the customers were read; an error before that leaves them for the next pull. One that cannot be confirmed now comes
   again with the next pull, so handle them idempotently. To lose none even if your program stops right after the pull,
-  use `pull(confirm=False)`, store `pull.removed`, then call `monster.confirm_removed(pull.removed)` (the command line
-  does this after writing its output).
+  use `pull(confirm=False)`, store the result, then call `monster.confirm_removed(pull)` (it also saves the state for
+  withdrawn values; the command line does this after writing its output).
+- **Withdrawn values (1.3.0):** a customer can take a single value out of what your company sees, or give you a new
+  individual mail address. The business terms (clause 3.1) then ask you to delete that value (the old address) within
+  the agreed time. A pull returns full cards, so the package compares each pull with the previous one and lists the
+  difference in `pull.withdrawn`: `kind` `m`, `p`, `a`, `e` (by the entry's `id`) or `n` (`id`: the name part's
+  letter), `reason` `removed` or `replaced` (with the old `address`). An unavailable card or a removed customer reports
+  nothing here. The state it compares with (per customer only entry ids, name-part letters and individual addresses,
+  never the cards) is kept by `marks`: by default `FileMarks` in the state directory (`$MONSTER_STATE_DIR`, else
+  `$XDG_STATE_HOME/monster-business`, else `~/.local/state/monster-business`), in `withdrawn-state.json`, so it survives
+  restarts; pass `marks=MemoryMarks()` only on purpose: then the first pull after a restart reports nothing. It is saved at the end of `pull()`, or by `confirm_removed(pull)` after
+  `pull(confirm=False)`; until then the same values come again. `withdrawn(previous_state, pull_json)` and
+  `next_state(...)` are the comparison on its own (PROTOCOL.md §8.1).
 - **Credit:** while your prepaid credit is overdrawn, a pull raises `ApiError` with `error == "credit_low"` (status
   402).
 - **Verified levels:** `verified` counts only attestations the server signed for that customer's own account

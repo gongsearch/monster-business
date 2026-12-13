@@ -101,6 +101,23 @@ def pull(server, confirm=True):
         return (monster.pull() if confirm else monster.pull(confirm=False)).to_json()
 
 
+class StateSurvivesARestartByDefault(unittest.TestCase):
+    def test_default_marks_are_files_in_the_state_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = os.environ.get("MONSTER_STATE_DIR")
+            os.environ["MONSTER_STATE_DIR"] = d
+            try:
+                with MonsterBusiness.login(V["scenario"]["apiKey"], transport=Stand(V["scenario"]["server"])) as monster:
+                    self.assertIsInstance(monster.lists.marks, FileMarks)
+                    self.assertIs(monster.withdrawal_state, monster.lists.marks)
+                    self.assertEqual(os.path.dirname(monster.withdrawal_state.state_path), d)
+            finally:
+                if old is None:
+                    del os.environ["MONSTER_STATE_DIR"]
+                else:
+                    os.environ["MONSTER_STATE_DIR"] = old
+
+
 class OneCustomerCannotStopAPull(unittest.TestCase):
     """B12: a customer whose data do not check out is reported without a card; the others and the removals come."""
 
@@ -267,6 +284,27 @@ class Marks(unittest.TestCase):
                     marks.get("a")
                 with self.assertRaises(ValueError):
                     marks.put("b", 1)
+
+    def test_withdrawn_state(self):
+        """The state for withdrawn values (§8.1): its own file, mode 600, per account; a damaged one fails closed."""
+        with tempfile.TemporaryDirectory() as d:
+            marks = FileMarks(d)
+            self.assertIsNone(marks.load_withdrawals("company"))
+            marks.save_withdrawals("company", {"cust": {"m": ["m1"]}})
+            marks.save_withdrawals("other", {})
+            marks.put("a", 7)
+            path = os.path.join(d, "withdrawn-state.json")
+            self.assertEqual(0o600, os.stat(path).st_mode & 0o777)
+            self.assertEqual({"cust": {"m": ["m1"]}}, FileMarks(d).load_withdrawals("company"))
+            self.assertEqual(["list-marks.json", "withdrawn-state.json"], sorted(os.listdir(d)))
+            for damaged in ("{", "[]", "\x00"):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(damaged)
+                with self.assertRaises(ValueError):
+                    marks.load_withdrawals("company")
+                with self.assertRaises(ValueError):
+                    marks.save_withdrawals("company", {})
+            self.assertEqual(7, marks.get("a"))
 
     def test_state_directory_is_private(self):
         with tempfile.TemporaryDirectory() as d:

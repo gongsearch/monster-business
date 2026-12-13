@@ -1,4 +1,4 @@
-# The company client protocol of mycontact.monster, version 1.2
+# The company client protocol of mycontact.monster, version 1.3
 
 This document describes everything a company's own system does to read the data its customers share with it.
 It is written for developers who build a client in a language other than Java or JavaScript, or who want to check ours.
@@ -33,7 +33,7 @@ repeats every part a company client needs.
 5. The connection list
 6. Attestations
 7. Removal notices
-8. The pull
+8. The pull (8.1 Withdrawn values)
 9. Webhooks
 10. Routes
 11. Test vectors
@@ -490,13 +490,63 @@ keeping them.
 {"at": "<time of the pull>",
  "customers": [{"userId", "since", "request", "ref",
                 "fields": [{"t", "e", "l", "s", "verified"}], "contact": {card} or null}],
- "removed": [{"userId", "ref", "at"}]}
+ "removed": [{"userId", "ref", "at"}],
+ "withdrawn": [{"userId", "kind", "id", "reason", "address"?, "at"}]}
 ```
 
 - `l` is the level when the customer answered.
 - `s` is `ok`, `unverified` (below the level you asked for) or `declined`.
 - `verified` is the level checked now.
+- `withdrawn`: the values customers withdrew since the previous pull (§8.1).
 - Use `userId` as the stable key in your systems.
+
+### 8.1 Withdrawn values
+
+A customer can take a single value out of what you see (it is missing from the next pull), or give you a new
+individual mail address (the old one then counts as withdrawn). The business terms (clause 3.1) end the sharing of that
+value: delete it within the agreed time. The pull returns full cards, so the client compares each pull with the state
+the previous one left and reports the difference as `withdrawn`.
+
+**The state:** per company account, `{customer userId: fingerprint}`. The fingerprint of a card holds only what is
+needed to notice a withdrawal, never the card itself:
+
+```json
+{"m": ["<ids>"], "p": ["<ids>"], "a": ["<ids>"], "e": ["<ids>"], "n": ["<letters>"], "al": {"<id>": "<address>"}}
+```
+
+- `m`, `p`, `a`, `e`: the `id`s of the card's entries, only non-empty strings, sorted, without duplicates;
+- `n`: the letters of the name parts `g f m p s c` whose value is a non-empty string, in that order;
+- `al`: for each mail entry with `al` the integer 1, a non-empty string `id` and a non-empty string `a`: `id` → `a`
+  (the first entry of an id counts). These addresses are kept because a replaced one must be reported;
+- empty parts are left out.
+
+Keep it with the rollback mark (§5.1), as private (mode 600) and written as safely (a new file moved over the old one).
+A damaged state fails closed: taking it as empty would skip the values withdrawn since.
+
+**Withdrawn values** of a pull, from the previous state (none: the first pull) and the pull's result (§8):
+1. No previous state: report nothing.
+2. Take each customer of the result once (the first entry of a `userId`). Skip a customer who is in `removed` (the
+   removal covers all of their data), one whose `contact` is null now (unavailable is not withdrawn), and one without a
+   fingerprint in the previous state (new). A customer missing from the result reports nothing either.
+3. For the others, compute the fingerprint of the current card and compare with the previous one:
+   - for `m`, `p`, `a`, `e` in this order, each previous id (sorted): missing now →
+     `{userId, kind: list name, id, reason: "removed", at}`;
+   - an id of `m` still there but with an address in the previous `al`: if the current entry's `a` differs from that
+     address (a new individual address), → `{userId, kind: "m", id, reason: "replaced", address: the OLD address, at}`;
+   - then each previous letter of `n` (order `g f m p s c`) that is missing now → `{userId, kind: "n", id: letter,
+     reason: "removed", at}`.
+   `at` is the pull's `at`.
+4. Not withdrawals: a changed value of an entry still there (an update), a new entry or name part, a field of the
+   request that is now `declined` (its entry's own rule covers it, so it is not reported twice).
+
+**The next state:** for each customer of the result (once), not in `removed`: the fingerprint of the card, or, if
+`contact` is null, the previous fingerprint (if any). Customers who were removed or are no longer in the result are
+dropped, so the state holds no one who stopped sharing.
+
+**Order** (as for removals, §7): save the next state only after the result was handed over (returned to the caller,
+or written to disk). An error before that keeps the old state, and the same values are reported again with the next
+pull: handle them idempotently. The libraries save it at the end of `pull()`, or, with `pull(confirm=false)`, in
+`confirmRemovals(pull)` / `confirm_removed(pull)`.
 
 ## 9. Webhooks
 
@@ -560,6 +610,7 @@ These are also open to API keys, but not used by the pull:
 | `webhook` | a signature |
 | `negative` | a forged event (signed by someone else), a box under the wrong context, a view under the wrong key version, a changed webhook body: all must fail |
 | `scenario` | a whole pull, described below |
+| `withdrawn` | withdrawn values (§8.1): `cases` of a previous state (`null`: none) and a pull's result (`current`), with the values to report (`expect`, in this order) and the state to keep (`next`): an entry removed, name parts removed, an individual address replaced, a card unavailable, the first pull, a customer removed |
 
 **The scenario:** the server's state before the pull is in `scenario.server`; what must come out is in
 `scenario.expect`. `scenario.now` is the time to count attestation ages against (§6, `maildomain`).
@@ -594,6 +645,8 @@ The events carry `t` in the year 2100, so the vectors never become too old.
 - **List:** the rollback mark is kept on disk; unknown fields are written back unchanged.
 - **Mailbox keys:** they must be signed by the customer (pinned key), not by your own identities.
 - **Removals:** confirmed only after they were handed over; never dropped unconfirmed (§7).
+- **Withdrawn values:** the state is saved only after they were handed over; it holds ids, letters and individual
+  addresses, never whole cards; a damaged state fails closed (§8.1).
 - **One customer at a time:** a broken or hostile entry makes that customer unavailable, it never stops the pull.
 - **Views:** they open only under the view id and key version they belong to.
 - **Attestations:** checked against the **pinned** attestation key; only statements of version 2 naming the customer's
@@ -603,7 +656,7 @@ The events carry `t` in the year 2100, so the vectors never become too old.
 - **Keys and data:**
   - the API key, AK and the identity seed stay in memory or in a secret store, never in logs;
   - decrypted customer data are personal data under the GDPR in your systems;
-  - delete them when a removal comes, unless the law requires keeping them.
+  - delete them when a removal comes, unless the law requires keeping them, and delete a withdrawn value (§8.1).
 - **Transport:** HTTPS only, no redirects, retries only on 502/503 and network errors.
 
 ## 13. Versions
@@ -631,6 +684,12 @@ The events carry `t` in the year 2100, so the vectors never become too old.
   366 days after `at` (§6). Clients that ignore both keep working: they show the aliased entry without an address (or
   not at all) and count it as 0. `business-v1.json` regenerated (same file name, same layout plus `scenario.now`,
   `attestation.maildomain` and four more customers). Library `monster-business` 1.2.0, Python package 1.2.0.
+- **Version 1.3 (2026-12-13):** withdrawn values (§8.1). The pull's result gets `withdrawn`
+  (`[{userId, kind, id, reason, address?, at}]`), computed on the client from a small state kept with the rollback
+  mark; the server and its data are unchanged. `business-v1.json` gets a `withdrawn` section (the rest is unchanged).
+  Library `monster-business` 1.3.0 (`Pull.withdrawn`, `Withdrawals`, `confirmRemovals(pull)`, the bridge's
+  `GET /withdrawn`), Python package 1.3.0 (`Pull.withdrawn`, `withdrawn()`, `next_state()`, `confirm_removed(pull)`).
+  Clients that ignore it keep working; the business terms still ask the company to delete withdrawn values.
 
 A change that breaks existing clients gets a new version of this document and of the vectors. New event types or
 list fields don't count as breaking: §5.3 and §5.5 already say what to do with unknown ones.

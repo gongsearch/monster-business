@@ -12,7 +12,7 @@ plugins {
 }
 
 group = 'monster.mycontact'
-version = '1.2.0'
+version = '1.3.0'
 
 repositories { mavenCentral() }
 
@@ -99,4 +99,9 @@ if (project.hasProperty('sign')) {
         useGpgCmd()
         sign publishing.publications.maven
     }
+}
+
+// tests keep the library's state (rollback marks, withdrawn values) in the build folder, never in ~/.local/state
+tasks.withType(Test).configureEach {
+    environment "MONSTER_STATE_DIR", layout.buildDirectory.dir("test-state").get().asFile.path
 }

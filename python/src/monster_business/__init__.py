@@ -9,15 +9,18 @@
             ...  # c.user_id, c.ref, c.contact, c.fields
         for r in pull.removed:
             ...  # delete r.user_id's data unless the law requires keeping them
+        for w in pull.withdrawn:
+            ...  # delete that value of w["userId"] (w["kind"], w["id"]; w.get("address") for a replaced address)
 """
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 from .client import SERVER, Customer, Field, MonsterBusiness, Pull, Removal  # noqa: E402
 from .crypto import SecurityError  # noqa: E402
 from .http import ApiError  # noqa: E402
 from .marks import FileMarks, MemoryMarks  # noqa: E402
 from .webhooks import verify_webhook  # noqa: E402
+from .withdrawals import fingerprint, next_state, withdrawn  # noqa: E402
 
 __version__ = VERSION
 __all__ = ["VERSION", "SERVER", "MonsterBusiness", "Pull", "Customer", "Field", "Removal", "ApiError", "SecurityError",
-           "FileMarks", "MemoryMarks", "verify_webhook"]
+           "FileMarks", "MemoryMarks", "verify_webhook", "withdrawn", "next_state", "fingerprint"]

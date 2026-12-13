@@ -12,7 +12,8 @@ from .crypto import (Identity, SecurityError, aead_open, attestation_level, b64,
                      hmac_sha256, seal_box, to_json, unb64, unb64url, view_aad)
 from .http import ApiError, Transport
 from .lists import Lists, entries, now_iso
-from .marks import MemoryMarks
+from .marks import FileMarks, default_state_dir
+from .withdrawals import MemoryState, next_state, withdrawn
 
 log = logging.getLogger("monster_business")
 
@@ -133,13 +134,19 @@ class Removal:
 
 @dataclass
 class Pull:
-    """All customers now, and those who stopped sharing and are not confirmed yet."""
+    """All customers now, those who stopped sharing and are not confirmed yet, and the values customers withdrew since
+    the previous pull whose state was saved (PROTOCOL.md §8.1): dicts {userId, kind, id, reason, address?, at}.
+
+    state is what to keep once the pull is handed over (saved by the pull, or by MonsterBusiness.confirm_removed)."""
     at: str
     customers: list
     removed: list
+    withdrawn: list = field(default_factory=list)
+    state: dict | None = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> dict:
-        return {"at": self.at, "customers": [c.to_json() for c in self.customers], "removed": [r.to_json() for r in self.removed]}
+        return {"at": self.at, "customers": [c.to_json() for c in self.customers], "removed": [r.to_json() for r in self.removed],
+                "withdrawn": [dict(w) for w in self.withdrawn]}
 
 
 class MonsterBusiness:
@@ -154,7 +161,13 @@ class MonsterBusiness:
         self.user_id = user_id
         self._ak = account_key
         self._me = identity
-        self.lists = Lists(transport, user_id, account_key, identity, marks if marks is not None else MemoryMarks())
+        # default: FileMarks in the default state directory, so the rollback mark and the state for withdrawn values
+        # (§8.1) survive a restart; pass MemoryMarks() only on purpose (the first pull after a restart then reports no
+        # withdrawn values)
+        self.lists = Lists(transport, user_id, account_key, identity, marks if marks is not None else FileMarks(default_state_dir()))
+        # where the state for withdrawn values is kept: the marks' store if it keeps that too, else memory
+        store = self.lists.marks
+        self.withdrawal_state = store if hasattr(store, "load_withdrawals") and hasattr(store, "save_withdrawals") else MemoryState()
         self._attestation_key = None
         self._attestation_keys = list(attestation_keys) if attestation_keys is not None else [ATTESTATION_KEY]
         self._clock = clock  # the time attestation ages are counted against (None: now; the vectors fix it)
@@ -163,8 +176,9 @@ class MonsterBusiness:
 
     @classmethod
     def login(cls, api_key: str, server: str = SERVER, marks=None, transport=None, attestation_keys=None, clock=None) -> "MonsterBusiness":
-        """Logs in with an API key (mcm_…). marks: where the list's rollback mark is kept (FileMarks for a command that
-        runs now and then; the default keeps it in memory). attestation_keys: the accepted fingerprints of the
+        """Logs in with an API key (mcm_…). marks: where the list's rollback mark and the state for withdrawn values
+        are kept (default: FileMarks in $MONSTER_STATE_DIR, else $XDG_STATE_HOME/monster-business, else
+        ~/.local/state/monster-business; MemoryMarks() only on purpose). attestation_keys: the accepted fingerprints of the
         attestation key (base64 of SHA-256 of its bundle); default $MONSTER_ATTESTATION_FP or the built-in production
         key (and the development key for a server on this machine). clock: a function giving the time (an aware
         datetime) attestation ages are counted against; for tests, the default is now."""
@@ -203,22 +217,37 @@ class MonsterBusiness:
     # ------------------------------------------------------------------ the pull (§8)
 
     def pull(self, confirm: bool = True) -> Pull:
-        """All customers now, and the customers who stopped sharing (removal notices not confirmed yet).
+        """All customers now, the customers who stopped sharing (removal notices not confirmed yet), and the values
+        customers withdrew since the previous pull (§8.1).
 
         With confirm (the default) the removals are confirmed into the customers' logs at the end, after the customers
-        were read: an error before that leaves them for the next pull. A notice that cannot be confirmed now is still
-        returned and comes again with the next pull. To be sure no removal is lost even if your program stops right
-        after this call, pull with confirm=False, store the removals, then call confirm_removed(pull.removed).
+        were read, and the state for withdrawn values is saved: an error before that leaves them for the next pull. A
+        notice that cannot be confirmed now is still returned and comes again with the next pull. To be sure no removal
+        or withdrawn value is lost even if your program stops right after this call, pull with confirm=False, store the
+        result, then call confirm_removed(pull).
         """
+        previous = self.withdrawal_state.load_withdrawals(self.user_id)
         lst = self.lists.load()
         removed = self._notices(lst)
         result = Pull(now_iso(), self._customers(lst), removed)
-        if confirm and removed:
+        plain = result.to_json()
+        result.withdrawn = withdrawn(previous, plain)
+        result.state = next_state(previous, plain)
+        if confirm:
             try:
-                self.confirm_removed(removed)
-            except Exception as e:  # noqa: BLE001 - not confirmed: they come again with the next pull
-                log.warning("Removal notices could not be confirmed: %s", e)
+                self._save_state(result)
+            except Exception as e:  # noqa: BLE001 - not saved: the withdrawn values come again with the next pull
+                log.warning("The state of withdrawn values could not be saved: %s", e)
+            if removed:
+                try:
+                    self.confirm_removed(removed)
+                except Exception as e:  # noqa: BLE001 - not confirmed: they come again with the next pull
+                    log.warning("Removal notices could not be confirmed: %s", e)
         return result
+
+    def _save_state(self, pull: Pull) -> None:
+        if pull.state is not None:
+            self.withdrawal_state.save_withdrawals(self.user_id, pull.state)
 
     def usage(self) -> dict:
         """The metering counters of this and earlier months ({months: [{month, update, customer}], plan})."""
@@ -241,7 +270,22 @@ class MonsterBusiness:
 
     def confirm_removed(self, removed) -> list:
         """Confirms removals of an earlier pull(confirm=False) into the customers' sharing logs (notice_seen, §7) and
-        drops their notices. Returns those confirmed; the others come again with the next pull."""
+        drops their notices. Returns those confirmed; the others come again with the next pull.
+
+        Given the Pull itself, it first saves its state for withdrawn values (§8.1), so the next pull reports only what
+        was withdrawn after it; if that fails, it raises after the removals were tried, and the withdrawn values come
+        again with the next pull."""
+        if isinstance(removed, Pull):
+            pull = removed
+            error = None
+            try:
+                self._save_state(pull)
+            except Exception as e:  # noqa: BLE001 - raised below, after the removals
+                error = e
+            done = self.confirm_removed(pull.removed)
+            if error is not None:
+                raise error
+            return done
         wanted = {r.mailbox for r in removed if r.mailbox is not None}
         if not wanted:
             return []

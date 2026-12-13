@@ -55,9 +55,31 @@ class Removal @JvmOverloads constructor(val userId: String, val ref: String?, va
     fun toJson(): JSONObject = JSONObject().put("userId", userId).put("ref", ref ?: JSONObject.NULL).put("at", at ?: JSONObject.NULL)
 }
 
-/** What [MonsterBusiness.pull] returns: all customers now, and those who stopped sharing and are not confirmed yet. */
-class Pull(val at: String, val customers: List<Customer>, val removed: List<Removal>) {
+/**
+ * A value a customer withdrew (PROTOCOL.md §8.1): it was in the customer's card at the previous pull and is not now, or
+ * the customer gave you a new individual mail address. The business terms ask you to delete it within the agreed time.
+ *
+ * @property kind "m" mail, "p" phone, "a" address, "e" event (by the entry's id) or "n" a part of the name (id: the
+ *   part's letter, g f m p s c)
+ * @property reason "removed", or "replaced" for an individual mail address (al: 1) the customer replaced by a new one
+ * @property address the old address of a replaced individual mail address (the one to delete), else null
+ * @property at the time of the pull that noticed it
+ */
+class Withdrawn(val userId: String, val kind: String, val id: String, val reason: String, val address: String?, val at: String?) {
+    fun toJson(): JSONObject = JSONObject().put("userId", userId).put("kind", kind).put("id", id).put("reason", reason)
+        .also { if (address != null) it.put("address", address) }.put("at", at ?: JSONObject.NULL)
+}
+
+/**
+ * What [MonsterBusiness.pull] returns: all customers now, those who stopped sharing and are not confirmed yet, and the
+ * values customers withdrew since the previous pull whose state was saved.
+ */
+class Pull @JvmOverloads constructor(val at: String, val customers: List<Customer>, val removed: List<Removal>,
+                                     val withdrawn: List<Withdrawn> = emptyList()) {
+    /** The state to keep once this pull is handed over (Withdrawals.next); saved by the pull or by confirmRemovals. */
+    internal var state: JSONObject? = null
+
     /** The same JSON as the command line prints (and as the Python package). */
     fun toJson(): JSONObject = JSONObject().put("at", at).put("customers", JSONArray(customers.map { it.toJson() }))
-        .put("removed", JSONArray(removed.map { it.toJson() }))
+        .put("removed", JSONArray(removed.map { it.toJson() })).put("withdrawn", JSONArray(withdrawn.map { it.toJson() }))
 }

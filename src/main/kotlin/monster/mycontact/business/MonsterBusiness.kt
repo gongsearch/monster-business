@@ -4,6 +4,7 @@ import monster.mycontact.android.e2e.AccountFlows
 import monster.mycontact.android.e2e.B64
 import monster.mycontact.android.e2e.Ctx
 import monster.mycontact.android.e2e.Json
+import monster.mycontact.android.e2e.ListMarks
 import monster.mycontact.android.e2e.Lists
 import monster.mycontact.android.e2e.Pins
 import monster.mycontact.android.e2e.Sharing
@@ -25,6 +26,7 @@ import java.time.temporal.ChronoUnit
  *     Pull pull = monster.pull();
  *     for (Customer c : pull.getCustomers()) { ... c.getUserId(), c.getRef(), c.getContact() ... }
  *     for (Removal r : pull.getRemoved()) { ... delete r.getUserId()'s data unless the law requires keeping them ... }
+ *     for (Withdrawn w : pull.getWithdrawn()) { ... delete that value of w.getUserId() (w.getKind(), w.getId()) ... }
  * }
  * ```
  *
@@ -37,29 +39,67 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
     val userId: String get() = c.userId
 
     /**
-     * All customers now (with their current data), and the customers who stopped sharing since the last confirmed pull.
+     * Where the state of the last pull is kept, to report withdrawn values (PROTOCOL.md §8.1). Default: the rollback
+     * mark's store if it keeps that too, else FileMarks in the default state directory ($MONSTER_STATE_DIR, else
+     * $XDG_STATE_HOME/monster-business, else ~/.local/state/monster-business), so nothing withdrawn is missed after a
+     * restart. Set Withdrawals.MemoryStore() only on purpose: then the first pull after a restart reports nothing.
+     */
+    var withdrawalState: Withdrawals.Store = (ListMarks.store as? Withdrawals.Store) ?: FileMarks(FileMarks.defaultDirectory())
+
+    /**
+     * All customers now (with their current data), the customers who stopped sharing since the last confirmed pull,
+     * and the values customers withdrew since the previous pull (PROTOCOL.md §8.1).
      *
      * With [confirm] (the default) the removal notices are confirmed into the customers' logs at the end, after the
-     * customers were read: an error before that leaves them for the next pull. A notice that cannot be confirmed now
-     * (e.g. the customer's key changed) is still returned, and comes again with the next pull. To be sure no removal
-     * is lost even if your program stops right after this call, pull with confirm = false, store the removals, then
-     * call [confirmRemovals] with them.
+     * customers were read, and the state for withdrawn values is saved: an error before that leaves them for the next
+     * pull. A notice that cannot be confirmed now (e.g. the customer's key changed) is still returned, and comes again
+     * with the next pull. To be sure no removal or withdrawn value is lost even if your program stops right after this
+     * call, pull with confirm = false, store the result, then call [confirmRemovals] with the pull.
      */
     @JvmOverloads
     fun pull(confirm: Boolean = true): Pull {
+        val previous = withdrawalState.loadWithdrawals(c.userId)
         val list = Lists.load(c)
         val removed = notices(list)
         val customers = customers(list)
-        val result = Pull(Instant.now().truncatedTo(ChronoUnit.MILLIS).toString(), customers, removed)
-        if (confirm && removed.isNotEmpty()) {
+        val at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
+        val plain = Pull(at, customers, removed).toJson()
+        val result = Pull(at, customers, removed, Withdrawals.withdrawn(previous, plain))
+        result.state = Withdrawals.next(previous, plain)
+        if (confirm) {
             try {
-                confirmRemovals(removed)
+                saveState(result)
             } catch (e: Exception) {
-                // not confirmed: the notices stay in the list and come again with the next pull
-                monster.mycontact.android.e2e.Log.w(TAG, "Removal notices could not be confirmed", e)
+                // not saved: the withdrawn values come again with the next pull
+                monster.mycontact.android.e2e.Log.w(TAG, "The state of withdrawn values could not be saved", e)
+            }
+            if (removed.isNotEmpty()) {
+                try {
+                    confirmRemovals(removed)
+                } catch (e: Exception) {
+                    // not confirmed: the notices stay in the list and come again with the next pull
+                    monster.mycontact.android.e2e.Log.w(TAG, "Removal notices could not be confirmed", e)
+                }
             }
         }
         return result
+    }
+
+    /**
+     * Confirms an earlier [pull] made with confirm = false, once its result is handed over: saves its state for
+     * withdrawn values (the next pull reports only what was withdrawn after it), then confirms its removals as
+     * [confirmRemovals] does. Returns the removals confirmed. If the state cannot be saved, this throws after the
+     * removals were tried; its withdrawn values then come again with the next pull.
+     */
+    fun confirmRemovals(pull: Pull): List<Removal> {
+        val saved = runCatching { saveState(pull) }
+        val done = confirmRemovals(pull.removed)
+        saved.getOrThrow()
+        return done
+    }
+
+    private fun saveState(pull: Pull) {
+        pull.state?.let { withdrawalState.saveWithdrawals(c.userId, it) }
     }
 
     /**
@@ -139,7 +179,7 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
     }
 
     companion object {
-        const val VERSION = "1.2.0"
+        const val VERSION = "1.3.0"
         const val SERVER = "https://mycontact.monster"
         private const val TAG = "monster-business"
         private val KEY = Regex("^mcm_([A-Za-z0-9_-]{8,24})\\.([A-Za-z0-9_-]{43})$")

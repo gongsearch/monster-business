@@ -247,6 +247,57 @@ class BusinessHardeningTest {
         }
     }
 
+    /** The state for withdrawn values (PROTOCOL.md §8.1): mode 600, per account, a damaged file fails closed. */
+    @Test
+    fun withdrawnState() {
+        val dir = Files.createTempDirectory("marks").toFile()
+        try {
+            val state = File(dir, "state")
+            val store = FileMarks(state)
+            assertNull(store.loadWithdrawals("company"))
+            store.saveWithdrawals("company", JSONObject().put("cust", JSONObject().put("m", JSONArray().put("m1"))))
+            store.saveWithdrawals("other", JSONObject())
+            store.put("a", 7) // the rollback marks are a file of their own
+            val file = File(state, "withdrawn-state.json")
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file.toPath())))
+            assertEquals("""{"cust":{"m":["m1"]}}""", Json.canonical(FileMarks(state).loadWithdrawals("company")))
+            assertEquals(listOf("list-marks.json", "withdrawn-state.json"), state.list()!!.sorted())
+            for (damaged in listOf("{", "[]", "", "\u0000")) {
+                file.writeText(damaged)
+                expectFailure { store.loadWithdrawals("company") }
+                expectFailure { store.saveWithdrawals("company", JSONObject()) }
+            }
+            assertEquals(7L, store.get("a"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** The bridge's log of withdrawn values: like the removal log, a damaged line is skipped. */
+    @Test
+    fun bridgeWithdrawnLog() {
+        val dir = Files.createTempDirectory("bridge").toFile()
+        val token = B64.url(bytes(32))
+        val state = File(dir, "state")
+        val http = Bridge("mcm_xxxxxxxxxxxx." + B64.url(bytes(32)), "http://127.0.0.1:9", token, state).start("127.0.0.1", 0)
+        try {
+            File(state, "withdrawn.jsonl").writeText(
+                """{"userId":"a","kind":"m","id":"m2","reason":"removed","at":"2026-12-13T10:00:00Z","n":1}""" + "\n{broken\n[1]\n" +
+                    """{"userId":"a","kind":"m","id":"m1","reason":"replaced","address":"old@example.org","at":"2026-12-13T10:01:00Z","n":2}""" + "\n")
+            val (status, body) = get(http.address.port, "/withdrawn?after=0", token)
+            assertEquals(200, status)
+            assertEquals(listOf("m2", "m1"), Json.objects(body!!.getJSONArray("entries")).map { it.getString("id") })
+            assertEquals(2, body.getInt("last"))
+            val after = get(http.address.port, "/withdrawn?after=1", token).second!!.getJSONArray("entries")
+            assertEquals("old@example.org", after.getJSONObject(0).getString("address"))
+            assertEquals(401, get(http.address.port, "/withdrawn", "wrong").first)
+            assertEquals(0, get(http.address.port, "/removed?after=0", token).second!!.getInt("last"))
+        } finally {
+            http.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
     // ------------------------------------------------------------------ B23: the bridge's removal log
 
     @Test

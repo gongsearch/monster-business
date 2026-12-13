@@ -556,6 +556,71 @@ def check_scenario(v: dict):
     assert final["fps"] == wl["fps"] and sorted(final["ev"]) == sorted(wl["ev"]) and final["x-web"] == wl["x-web"]
 
 
+# ---------------------------------------------------------------------- §8.1 withdrawn values
+
+def card_state(card: dict) -> dict:
+    """What a pull keeps of a card: entry ids, name-part letters, the addresses of al: 1 mail entries."""
+    st = {}
+    for kind in ("m", "p", "a", "e"):
+        ids = set()
+        for x in card.get(kind) or []:
+            if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]:
+                ids.add(x["id"])
+        if ids:
+            st[kind] = sorted(ids)
+    name = card.get("n") if isinstance(card.get("n"), dict) else {}
+    letters = [k for k in "gfmpsc" if isinstance(name.get(k), str) and name[k]]
+    if letters:
+        st["n"] = letters
+    own = {}
+    for x in card.get("m") or []:
+        if isinstance(x, dict) and type(x.get("al")) is int and x["al"] == 1 and isinstance(x.get("id"), str) and x["id"] \
+                and isinstance(x.get("a"), str) and x["a"]:
+            own.setdefault(x["id"], x["a"])
+    if own:
+        st["al"] = own
+    return st
+
+
+def withdrawn_values(previous, result: dict):
+    """The withdrawn list and the next state, from PROTOCOL.md §8.1."""
+    gone = {r["userId"] for r in result["removed"]}
+    first = {}
+    for c in result["customers"]:
+        first.setdefault(c["userId"], c.get("contact"))
+    out, nxt = [], {}
+    for user, card in first.items():
+        if user in gone:
+            continue
+        old = (previous or {}).get(user)
+        if card is None:
+            if old is not None:
+                nxt[user] = old
+            continue
+        nxt[user] = now = card_state(card)
+        if previous is None or old is None:
+            continue
+        for kind in ("m", "p", "a", "e"):
+            for i in sorted(old.get(kind, [])):
+                if i not in now.get(kind, []):
+                    out.append({"userId": user, "kind": kind, "id": i, "reason": "removed", "at": result["at"]})
+                elif kind == "m" and i in old.get("al", {}):
+                    current = [x.get("a") for x in card["m"] if isinstance(x, dict) and x.get("id") == i][0]
+                    if current != old["al"][i]:
+                        out.append({"userId": user, "kind": "m", "id": i, "reason": "replaced", "address": old["al"][i], "at": result["at"]})
+        for k in "gfmpsc":
+            if k in old.get("n", []) and k not in now.get("n", []):
+                out.append({"userId": user, "kind": "n", "id": k, "reason": "removed", "at": result["at"]})
+    return out, nxt
+
+
+def check_withdrawn(v: dict):
+    for case in v["withdrawn"]["cases"]:
+        got, nxt = withdrawn_values(case["previous"], case["current"])
+        assert got == case["expect"], (case["name"], got)
+        assert canonical(nxt) == canonical(case["next"]), (case["name"], nxt)
+
+
 def check_match_keys(m: dict):
     for raw, want in m["norm"]:
         assert norm(raw) == want, (raw, norm(raw), want)
@@ -580,3 +645,5 @@ if __name__ == "__main__":
     print("single steps: ok")
     check_scenario(vectors)
     print("whole pull: ok")
+    check_withdrawn(vectors)
+    print("withdrawn values: ok")

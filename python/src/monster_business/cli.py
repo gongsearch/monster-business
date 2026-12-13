@@ -1,8 +1,8 @@
 """The command line: MONSTER_API_KEY=mcm_… monster-business pull [--out customers.json] [--state DIR]
 
-Prints {at, customers, removed} as JSON, the same as the Java command line and tools/monster-business in the web
-repository. MONSTER_URL selects another server (development). The list's rollback mark is kept in --state
-(default $MONSTER_STATE_DIR or ~/.local/state/monster-business).
+Prints {at, customers, removed, withdrawn} as JSON, the same as the Java command line and tools/monster-business in the web
+repository. MONSTER_URL selects another server (development). The list's rollback mark and the state for withdrawn
+values are kept in --state (default $MONSTER_STATE_DIR or ~/.local/state/monster-business).
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="monster-business", description="Pull your customers' data from mycontact.monster.")
     p.add_argument("command", choices=["pull"])
     p.add_argument("--out", help="write the JSON to this file (mode 600) instead of printing it")
-    p.add_argument("--state", default=None, help="directory for the list's rollback mark")
+    p.add_argument("--state", default=None, help="directory for the list's rollback mark and the state for withdrawn values")
     args = p.parse_args(argv)
     key = os.environ.get("MONSTER_API_KEY", "").strip()
     if not key:
@@ -39,7 +39,8 @@ def main(argv=None) -> int:
     try:
         marks = FileMarks(args.state or default_state_dir())
         with MonsterBusiness.login(key, os.environ.get("MONSTER_URL") or SERVER, marks=marks) as monster:
-            # the removals are confirmed only once the result is written out (PROTOCOL.md §7)
+            # the removals are confirmed, and the state for withdrawn values saved, only once the result is written out
+            # (PROTOCOL.md §7, §8.1)
             pull = monster.pull(confirm=False)
             text = json.dumps(pull.to_json(), indent=2, ensure_ascii=False) + "\n"
             if args.out:
@@ -47,12 +48,11 @@ def main(argv=None) -> int:
             else:
                 sys.stdout.write(text)
                 sys.stdout.flush()
-            if pull.removed:
-                try:
-                    monster.confirm_removed(pull.removed)
-                except Exception as e:  # noqa: BLE001
-                    print("monster-business: removals not confirmed yet, they come again with the next pull: " + (str(e) or type(e).__name__),
-                          file=sys.stderr)
+            try:
+                monster.confirm_removed(pull)
+            except Exception as e:  # noqa: BLE001
+                print("monster-business: not confirmed yet, removals and withdrawn values come again with the next pull: "
+                      + (str(e) or type(e).__name__), file=sys.stderr)
     except Exception as e:  # noqa: BLE001
         print("monster-business: " + (str(e) or type(e).__name__), file=sys.stderr)
         return 1

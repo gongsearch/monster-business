@@ -2,6 +2,7 @@ package monster.mycontact.business
 
 import monster.mycontact.android.e2e.B64
 import monster.mycontact.android.e2e.Json
+import monster.mycontact.android.e2e.ListMarks
 import monster.mycontact.android.e2e.Transport
 import monster.mycontact.android.e2e.Verify
 import monster.mycontact.crypto.AccountKeys
@@ -70,6 +71,73 @@ class BusinessVectorsTest {
         assertEquals("real@example.org", got.getJSONObject(1).getString("a"))
         val none = BusinessViews.merge(JSONObject().put("m", JSONArray().put(JSONObject().put("id", "m1").put("al", 1))), null)
         assertEquals(0, none.getJSONArray("m").length())
+    }
+
+    /** Withdrawn values (PROTOCOL.md §8.1): the pure comparison of a state and a pull's result, and the next state. */
+    @Test
+    fun withdrawn() {
+        val section = JSONObject(file.readText()).getJSONObject("withdrawn")
+        assertEquals(Json.canonical(JSONObject(WITHDRAWN)), Json.canonical(section))
+        for (case in Json.objects(section.getJSONArray("cases"))) {
+            val name = case.getString("name")
+            val previous = case.opt("previous") as? JSONObject
+            val current = case.getJSONObject("current")
+            val got = JSONArray(Withdrawals.withdrawn(previous, current).map { it.toJson() })
+            assertEquals(name, Json.canonical(case.getJSONArray("expect")), Json.canonical(got))
+            assertEquals(name, Json.canonical(case.getJSONObject("next")), Json.canonical(Withdrawals.next(previous, current)))
+        }
+    }
+
+    /**
+     * Withdrawn values in a whole pull: the scenario's first pull reports none and stores the state; a state that holds
+     * an entry the card no longer has reports it, again with each pull(false) until confirmRemovals(pull) saves the
+     * state.
+     */
+    @Test
+    fun withdrawnInAPull() {
+        assumeTrue(System.getenv("MONSTER_WRITE_VECTORS") == null)
+        val s = JSONObject(file.readText()).getJSONObject("scenario")
+        val server = Stand(s.getJSONObject("server"))
+        val pin = listOf(s.getJSONObject("server").getJSONObject("verifyKey").getString("fp"))
+        val now = Instant.parse(s.getString("now"))
+        val store = Withdrawals.MemoryStore()
+        // the rollback marks are global: this test pulls the scenario several times, with marks of its own
+        val marks = ListMarks.store
+        ListMarks.store = object : ListMarks.Store {
+            private val m = HashMap<String, Long>()
+            override fun get(name: String) = m[name]
+            override fun put(name: String, value: Long) {
+                m[name] = value
+            }
+            override fun remove(name: String) {
+                m.remove(name)
+            }
+        }
+        try {
+            pulls(s, server, pin, now, store)
+        } finally {
+            ListMarks.store = marks
+        }
+    }
+
+    private fun pulls(s: JSONObject, server: Stand, pin: List<String>, now: Instant, store: Withdrawals.Store) {
+        MonsterBusiness.login(s.getString("apiKey"), server, pin, { now }) { server.get(it) }.use { monster ->
+            monster.withdrawalState = store
+            val first = monster.pull()
+            assertTrue(first.withdrawn.isEmpty())
+            val state = store.loadWithdrawals(monster.userId)!!
+            assertEquals(first.customers.count { it.contact != null }, state.length())
+            // pretend the previous pull saw one more mail entry of Anna's
+            val anna = first.customers.first { it.ref == "K-1001" }.userId
+            state.getJSONObject(anna).getJSONArray("m").put("m9")
+            store.saveWithdrawals(monster.userId, state)
+            val second = monster.pull(false)
+            assertEquals(listOf("$anna m m9 removed"), second.withdrawn.map { "${it.userId} ${it.kind} ${it.id} ${it.reason}" })
+            assertEquals(1, second.toJson().getJSONArray("withdrawn").length())
+            assertEquals(1, monster.pull(false).withdrawn.size) // not confirmed: it comes again
+            monster.confirmRemovals(second)
+            assertTrue(monster.pull(false).withdrawn.isEmpty())
+        }
     }
 
     @Test
@@ -262,7 +330,8 @@ class BusinessVectorsTest {
         val verifyKey = JSONObject().put("bundle", B64.enc(attestation.bundle().encoded())).put("fp", B64.enc(attestation.bundle().fingerprint()))
 
         val o = JSONObject()
-        o.put("about", "Test vectors of monster-business/PROTOCOL.md, version 1.2 (attestation statements of version 2, individual mail addresses). All keys are random and belong to nobody. " +
+        o.put("withdrawn", JSONObject(WITHDRAWN))
+        o.put("about", "Test vectors of monster-business/PROTOCOL.md, version 1.3 (attestation statements of version 2, individual mail addresses, withdrawn values). All keys are random and belong to nobody. " +
             "Binary values: base64 (standard, with padding) unless the name ends in Hex or Url (base64url without padding).")
         o.put("by", "monster-business " + MonsterBusiness.VERSION)
         o.put("ids", JSONObject().put("company", companyId).put("anna", annaId).put("ben", benId).put("mallory", malloryId)
@@ -497,6 +566,7 @@ class BusinessVectorsTest {
         assertEquals(Json.canonical(want.getJSONArray("customers")), Json.canonical(pull.getJSONArray("customers")))
         val removed = Json.objects(pull.getJSONArray("removed")).map { JSONObject().put("userId", it.get("userId")).put("ref", it.get("ref")) }
         assertEquals(Json.canonical(want.getJSONArray("removed")), Json.canonical(JSONArray(removed)))
+        assertEquals(0, pull.getJSONArray("withdrawn").length()) // a first pull: nothing to compare with (§8.1)
 
         // the consent entry, its name box opened with the customer's key (given by the vectors only)
         val consent = Json.objects(e.getJSONArray("consent"))
@@ -586,5 +656,17 @@ class BusinessVectorsTest {
         const val FAR_FUTURE = 4102444800000L // 2100-01-01
         /** The time the scenario's attestations are checked at (their age, PROTOCOL.md §6). */
         const val NOW = "2026-12-13T12:00:00Z"
+
+        /** The withdrawn section (PROTOCOL.md §8.1): written by hand, no keys in it. */
+        const val WITHDRAWN = """
+{"about": "Withdrawn values (PROTOCOL.md §8.1): the state the previous pull left (previous, null: none) and this pull's result (current), the withdrawn values to report (expect, in this order) and the state to keep (next).", "cases": [
+  {"name": "entry removed", "why": "m2 and p1 were taken out of the company's view; a1 changed its value (an update, not a withdrawal); the declined phone field is covered by p1", "previous": {"cust-1": {"m": ["m1", "m2"], "p": ["p1"], "a": ["a1"], "e": ["e1"], "n": ["g", "f"]}}, "current": {"at": "2026-12-13T12:00:00.000Z", "customers": [{"userId": "cust-1", "since": "2026-12-01T08:00:00Z", "request": "rq_withdrawn", "ref": "K-cust-1", "fields": [{"t": "mail", "e": "m1", "l": 0, "s": "ok", "verified": 0}, {"t": "phone", "e": null, "l": 0, "s": "declined", "verified": 0}], "contact": {"n": {"g": "Anna", "f": "Muster"}, "m": [{"id": "m1", "t": "Work", "a": "anna@example.org"}], "p": [], "a": [{"id": "a1", "t": "Home", "s": "Neue Str. 2", "pc": "10115", "c": "Berlin", "co": "DE"}], "e": [{"id": "e1", "t": "Birthday", "d": "1990-04-01"}]}}], "removed": []}, "expect": [{"userId": "cust-1", "kind": "m", "id": "m2", "reason": "removed", "at": "2026-12-13T12:00:00.000Z"}, {"userId": "cust-1", "kind": "p", "id": "p1", "reason": "removed", "at": "2026-12-13T12:00:00.000Z"}], "next": {"cust-1": {"m": ["m1"], "a": ["a1"], "e": ["e1"], "n": ["g", "f"]}}},
+  {"name": "name part removed", "why": "the family name is now empty and the company part is gone; the middle name is new (not a withdrawal)", "previous": {"cust-2": {"m": ["m1"], "n": ["g", "f", "c"]}}, "current": {"at": "2026-12-13T12:00:00.000Z", "customers": [{"userId": "cust-2", "since": "2026-12-01T08:00:00Z", "request": "rq_withdrawn", "ref": "K-cust-2", "fields": [], "contact": {"n": {"g": "Ben", "f": "", "m": "Karl"}, "m": [{"id": "m1", "t": "Home", "a": "ben@example.org"}]}}], "removed": []}, "expect": [{"userId": "cust-2", "kind": "n", "id": "f", "reason": "removed", "at": "2026-12-13T12:00:00.000Z"}, {"userId": "cust-2", "kind": "n", "id": "c", "reason": "removed", "at": "2026-12-13T12:00:00.000Z"}], "next": {"cust-2": {"m": ["m1"], "n": ["g", "m"]}}},
+  {"name": "individual address replaced", "why": "m1 (al: 1) got a new individual address: the old one is withdrawn; m2 kept its address; m4 (al: 1) was removed: reported by its id", "previous": {"cust-3": {"m": ["m1", "m2", "m3", "m4"], "al": {"m1": "beispiel-gmbh.k7q2m9ab@example.org", "m2": "beispiel-gmbh.zz11aa22@example.net", "m4": "beispiel-gmbh.q9w8e7r6@example.org"}}}, "current": {"at": "2026-12-13T12:00:00.000Z", "customers": [{"userId": "cust-3", "since": "2026-12-01T08:00:00Z", "request": "rq_withdrawn", "ref": "K-cust-3", "fields": [], "contact": {"m": [{"id": "m1", "t": "Work", "al": 1, "a": "beispiel-gmbh.p4x8c2rd@example.org"}, {"id": "m2", "t": "Other", "al": 1, "a": "beispiel-gmbh.zz11aa22@example.net"}, {"id": "m3", "t": "Home", "a": "clara@example.org"}]}}], "removed": []}, "expect": [{"userId": "cust-3", "kind": "m", "id": "m1", "reason": "replaced", "address": "beispiel-gmbh.k7q2m9ab@example.org", "at": "2026-12-13T12:00:00.000Z"}, {"userId": "cust-3", "kind": "m", "id": "m4", "reason": "removed", "at": "2026-12-13T12:00:00.000Z"}], "next": {"cust-3": {"m": ["m1", "m2", "m3"], "al": {"m1": "beispiel-gmbh.p4x8c2rd@example.org", "m2": "beispiel-gmbh.zz11aa22@example.net"}}}},
+  {"name": "contact unavailable", "why": "the card cannot be read now (contact null): unavailable is not withdrawn; the previous state is kept", "previous": {"cust-4": {"m": ["m1"], "n": ["g"]}}, "current": {"at": "2026-12-13T12:00:00.000Z", "customers": [{"userId": "cust-4", "since": "2026-12-01T08:00:00Z", "request": "rq_withdrawn", "ref": "K-cust-4", "fields": [], "contact": null}], "removed": []}, "expect": [], "next": {"cust-4": {"m": ["m1"], "n": ["g"]}}},
+  {"name": "first pull", "why": "no state yet: nothing is reported, the state is stored", "previous": null, "current": {"at": "2026-12-13T12:00:00.000Z", "customers": [{"userId": "cust-5", "since": "2026-12-01T08:00:00Z", "request": "rq_withdrawn", "ref": "K-cust-5", "fields": [], "contact": {"n": {"g": "Dora", "f": "Beispiel"}, "m": [{"id": "m1", "t": "Work", "al": 1, "a": "beispiel-gmbh.abcd1234@example.org"}], "p": [{"id": "p1", "t": "Mobile", "n": "+49 151 00000000"}]}}], "removed": []}, "expect": [], "next": {"cust-5": {"m": ["m1"], "p": ["p1"], "n": ["g", "f"], "al": {"m1": "beispiel-gmbh.abcd1234@example.org"}}}},
+  {"name": "customer removed", "why": "cust-6 stopped sharing (a removal notice covers it) and cust-7 is no longer a customer: both states are dropped, nothing is withdrawn; cust-9 is new", "previous": {"cust-6": {"m": ["m1"], "n": ["g", "f"]}, "cust-7": {"p": ["p1"]}, "cust-8": {"m": ["m1"]}}, "current": {"at": "2026-12-13T12:00:00.000Z", "customers": [{"userId": "cust-8", "since": "2026-12-01T08:00:00Z", "request": "rq_withdrawn", "ref": "K-cust-8", "fields": [], "contact": {"m": [{"id": "m1", "t": "Home", "a": "emil@example.org"}]}}, {"userId": "cust-9", "since": "2026-12-01T08:00:00Z", "request": "rq_withdrawn", "ref": "K-cust-9", "fields": [], "contact": {"n": {"g": "Fritz"}}}], "removed": [{"userId": "cust-6", "ref": "K-cust-6", "at": "2026-12-13T11:00:00Z"}]}, "expect": [], "next": {"cust-8": {"m": ["m1"]}, "cust-9": {"n": ["g"]}}}
+]}
+"""
     }
 }

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
-from monster_business import ApiError, MemoryMarks, MonsterBusiness, SecurityError, verify_webhook
+from monster_business import ApiError, MemoryMarks, MonsterBusiness, SecurityError, next_state, verify_webhook, withdrawn
 from monster_business.client import merge_aliases
 from monster_business.crypto import (Identity, aead_open, attestation_level, b64, b64url, derive, domain_key, fingerprint, hkdf, match_key,
                                      norm, unb64, vf_hash)
@@ -169,13 +169,14 @@ class VectorsTest(unittest.TestCase):
     def test_scenario(self):
         sc = self.v["scenario"]
         server = Stand(sc["server"])
-        with MonsterBusiness.login(sc["apiKey"], transport=server, attestation_keys=[sc["server"]["verifyKey"]["fp"]],
+        with MonsterBusiness.login(sc["apiKey"], transport=server, marks=MemoryMarks(), attestation_keys=[sc["server"]["verifyKey"]["fp"]],
                                    clock=lambda: at(sc["now"])) as monster:
             pull = monster.pull().to_json()
             ak = monster._ak
         want = sc["expect"]
         self.assertEqual(canonical(want["pull"]["customers"]), canonical(pull["customers"]))
         self.assertEqual(want["pull"]["removed"], [{"userId": r["userId"], "ref": r["ref"]} for r in pull["removed"]])
+        self.assertEqual([], pull["withdrawn"])  # a first pull: nothing to compare with (§8.1)
         self.assertEqual(sorted(want["inboxApplied"]), sorted(server.applied))
         self.assertEqual([], server.s["inbox"])
         self.assertEqual([(c["user"], c["counterpart"], c["action"]) for c in want["consent"]],
@@ -195,10 +196,38 @@ class VectorsTest(unittest.TestCase):
         self.assertEqual(wl["x-web"], final["x-web"])
         self.assertIn("/api/account/logout", server.calls)
 
+    def test_withdrawn(self):
+        """Withdrawn values (§8.1): the pure comparison of a state and a pull's result, and the next state."""
+        for case in self.v["withdrawn"]["cases"]:
+            self.assertEqual(case["expect"], withdrawn(case["previous"], case["current"]), case["name"])
+            self.assertEqual(canonical(case["next"]), canonical(next_state(case["previous"], case["current"])), case["name"])
+
+    def test_withdrawn_in_a_pull(self):
+        """The first pull reports none and stores the state; a state holding an entry the card no longer has reports it,
+        again with each pull(confirm=False) until confirm_removed(pull) saves the state."""
+        sc = self.v["scenario"]
+        server = Stand(sc["server"])
+        marks = MemoryMarks()
+        with MonsterBusiness.login(sc["apiKey"], transport=server, marks=marks, attestation_keys=[sc["server"]["verifyKey"]["fp"]],
+                                   clock=lambda: at(sc["now"])) as monster:
+            first = monster.pull()
+            self.assertEqual([], first.withdrawn)
+            state = marks.load_withdrawals(monster.user_id)
+            self.assertEqual(len([c for c in first.customers if c.contact is not None]), len(state))
+            anna = self.v["ids"]["anna"]
+            state[anna]["m"].append("m9")
+            marks.save_withdrawals(monster.user_id, state)
+            second = monster.pull(confirm=False)
+            self.assertEqual([(anna, "m", "m9", "removed")], [(w["userId"], w["kind"], w["id"], w["reason"]) for w in second.withdrawn])
+            self.assertEqual(second.withdrawn, second.to_json()["withdrawn"])
+            self.assertEqual(1, len(monster.pull(confirm=False).withdrawn))  # not confirmed: it comes again
+            monster.confirm_removed(second)
+            self.assertEqual([], monster.pull(confirm=False).withdrawn)
+
     def test_attestation_key_is_pinned(self):
         """The stand-in's key is the vectors' own, not a pinned one: nothing is verified, the pull goes on (B19)."""
         sc = self.v["scenario"]
-        with MonsterBusiness.login(sc["apiKey"], transport=Stand(sc["server"])) as monster:
+        with MonsterBusiness.login(sc["apiKey"], transport=Stand(sc["server"]), marks=MemoryMarks()) as monster:
             pull = monster.pull().to_json()
         anna = next(c for c in pull["customers"] if c["userId"] == self.v["ids"]["anna"])
         self.assertIsNotNone(anna["contact"])
@@ -265,7 +294,7 @@ class KeyChangeTest(unittest.TestCase):
         server.s["keys"][ids["ben"]] = b64(new.bundle)
         if rot_for_ben is not None:
             server.s["rot"][ids["ben"]] = rot_for_ben(old_seed, new)
-        with MonsterBusiness.login(sc["apiKey"], transport=server) as monster:
+        with MonsterBusiness.login(sc["apiKey"], transport=server, marks=MemoryMarks()) as monster:
             pull = monster.pull().to_json()
             ak = monster._ak
         final = json.loads(aead_open(derive(ak, "connections"), unb64(server.s["list"]["data"]), ("monster-list:" + ids["company"]).encode()))
@@ -313,7 +342,7 @@ class LoginTest(unittest.TestCase):
         server = Stand(self.v["scenario"]["server"])
         server.s["login"] = dict(server.s["login"], publicKey=b64(Identity(os.urandom(32)).bundle))
         with self.assertRaises(SecurityError):
-            MonsterBusiness.login(self.v["scenario"]["apiKey"], transport=server)
+            MonsterBusiness.login(self.v["scenario"]["apiKey"], transport=server, marks=MemoryMarks())
 
     def test_https_only(self):
         from monster_business.http import Transport

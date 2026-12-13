@@ -13,10 +13,10 @@ import kotlin.system.exitProcess
  *     MONSTER_API_KEY=mcm_… java -jar monster-business.jar pull [--out customers.json] [--state DIR]
  *     MONSTER_API_KEY=mcm_… MONSTER_BRIDGE_TOKEN=… java -jar monster-business.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]
  *
- * `pull` prints {at, customers, removed} as JSON (the same as the Python package and tools/monster-business in the web
+ * `pull` prints {at, customers, removed, withdrawn} as JSON (the same as the Python package and tools/monster-business in the web
  * repository). `serve` runs the bridge (Bridge, the Docker image); it listens on --host, else $MONSTER_BRIDGE_HOST, else
  * 127.0.0.1 (the Docker image sets 0.0.0.0). MONSTER_URL selects another server (development).
- * The state directory keeps the list's rollback mark (and the bridge's removal log); default $MONSTER_STATE_DIR or
+ * The state directory keeps the list's rollback mark, the state for withdrawn values (and the bridge's logs); default $MONSTER_STATE_DIR or
  * ~/.local/state/monster-business.
  */
 object Main {
@@ -40,7 +40,8 @@ object Main {
             }
             val out = option("--out")
             MonsterBusiness.login(key!!, server).use { monster ->
-                // the removals are confirmed only once the result is written out (PROTOCOL.md §7)
+                // the removals are confirmed, and the state for withdrawn values saved, only once the result is written
+                // out (PROTOCOL.md §7, §8.1)
                 val pull = monster.pull(false)
                 val text = pull.toJson().toString(2) + "\n"
                 if (out == null) {
@@ -50,12 +51,10 @@ object Main {
                 } else {
                     write(File(out), text)
                 }
-                if (pull.removed.isNotEmpty()) {
-                    try {
-                        monster.confirmRemovals(pull.removed)
-                    } catch (e: Exception) {
-                        System.err.println("monster-business: removals not confirmed yet, they come again with the next pull: " + (e.message ?: e.toString()))
-                    }
+                try {
+                    monster.confirmRemovals(pull)
+                } catch (e: Exception) {
+                    System.err.println("monster-business: not confirmed yet, removals and withdrawn values come again with the next pull: " + (e.message ?: e.toString()))
                 }
             }
         } catch (e: Exception) {
