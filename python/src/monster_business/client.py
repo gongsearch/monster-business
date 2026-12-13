@@ -1,0 +1,241 @@
+"""A company's own systems at mycontact.monster (PROTOCOL.md): log in with an API key, then pull your customers."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+
+from .crypto import (Identity, SecurityError, aead_open, attestation_level, b64, derive, fingerprint, from_json, hmac_sha256,
+                     seal_box, to_json, unb64, unb64url, view_aad)
+from .http import ApiError, Transport
+from .lists import Lists, entries, now_iso
+from .marks import MemoryMarks
+
+log = logging.getLogger("monster_business")
+
+SERVER = "https://mycontact.monster"
+_KEY = re.compile(r"mcm_([A-Za-z0-9_-]{8,24})\.([A-Za-z0-9_-]{43})")
+
+
+@dataclass
+class Field:
+    """One field of a data request and how the customer answered it.
+
+    type: name, company, mail, phone, address or birthday. entry: the answering entry of the contact ("n" for the name,
+    else an entry's id), None if declined. level: the entry's level when the customer answered. status: "ok",
+    "unverified" (below the level asked for) or "declined". verified: the level the entry has now, checked here
+    (0 none, 1 mail address confirmed by code, 2 German eID or the EU VAT register).
+    """
+    type: str
+    entry: str | None
+    level: int
+    status: str
+    verified: int = 0
+
+    def to_json(self) -> dict:
+        return {"t": self.type, "e": self.entry, "l": self.level, "s": self.status, "verified": self.verified}
+
+
+@dataclass
+class Customer:
+    """A customer who answered one of your data requests. Use user_id as the key in your systems.
+
+    contact: the customer's current card (n name, m mails, p phones, a addresses, e events), or None while it cannot
+    be read (the customer's key changed and is not confirmed yet, or the view is not there).
+    """
+    user_id: str
+    since: str | None
+    request: str | None
+    ref: str | None
+    fields: list = field(default_factory=list)
+    contact: dict | None = None
+
+    def entry(self, f: Field):
+        """The entry answering this field: the name object, or the mail/phone/address/event with its id."""
+        if self.contact is None or f.entry is None:
+            return None
+        if f.entry == "n":
+            return self.contact.get("n")
+        for part in ("m", "p", "a", "e"):
+            for e in self.contact.get(part) or []:
+                if isinstance(e, dict) and str(e.get("id")) == f.entry:
+                    return e
+        return None
+
+    def to_json(self) -> dict:
+        return {"userId": self.user_id, "since": self.since, "request": self.request, "ref": self.ref,
+                "fields": [f.to_json() for f in self.fields], "contact": self.contact}
+
+
+@dataclass
+class Removal:
+    """A customer who stopped sharing: delete their data unless the law requires keeping them."""
+    user_id: str
+    ref: str | None
+    at: str | None
+
+    def to_json(self) -> dict:
+        return {"userId": self.user_id, "ref": self.ref, "at": self.at}
+
+
+@dataclass
+class Pull:
+    """All customers now, and those who stopped sharing since the last pull (each reported once)."""
+    at: str
+    customers: list
+    removed: list
+
+    def to_json(self) -> dict:
+        return {"at": self.at, "customers": [c.to_json() for c in self.customers], "removed": [r.to_json() for r in self.removed]}
+
+
+class MonsterBusiness:
+    """A logged-in company client. Not thread-safe: one per thread, or a lock around it.
+
+        with MonsterBusiness.login(os.environ["MONSTER_API_KEY"]) as monster:
+            pull = monster.pull()
+    """
+
+    def __init__(self, transport, user_id: str, account_key: bytes, identity: Identity, marks=None):
+        self.t = transport
+        self.user_id = user_id
+        self._ak = account_key
+        self._me = identity
+        self.lists = Lists(transport, user_id, account_key, identity, marks if marks is not None else MemoryMarks())
+        self._attestation_key = None
+
+    # ------------------------------------------------------------------ login (§4)
+
+    @classmethod
+    def login(cls, api_key: str, server: str = SERVER, marks=None, transport=None) -> "MonsterBusiness":
+        """Logs in with an API key (mcm_…). marks: where the list's rollback mark is kept (FileMarks for a command that
+        runs now and then; the default keeps it in memory)."""
+        m = _KEY.fullmatch(api_key.strip())
+        if m is None:
+            raise ValueError("This is not an API key of mycontact.monster.")
+        key_id, secret = m.group(1), unb64url(m.group(2))
+        t = transport if transport is not None else Transport(server)
+        auth = hmac_sha256(secret, b"monster-bkey:auth")
+        wrap_key = hmac_sha256(secret, b"monster-bkey:wrap")
+        r = t.post("/api/b/v1/login", {"key": key_id + "." + b64(auth)})
+        account_key = aead_open(wrap_key, unb64(r["wrap"]), ("monster-bkey:" + key_id).encode("ascii"))
+        wrapped = unb64(r["identity"])
+        if not wrapped or wrapped[0] != 1:
+            raise SecurityError("unknown identity wrap")
+        user_id = r["userid"]
+        identity = Identity(aead_open(derive(account_key, "identity"), wrapped[1:], ("monster-identity:" + user_id).encode("ascii")))
+        if b64(identity.bundle) != r["publicKey"]:
+            raise SecurityError("identity_mismatch: the server's public key is not this account's")
+        return cls(t, user_id, account_key, identity, marks)
+
+    def close(self) -> None:
+        """Ends the session on the server."""
+        try:
+            self.t.post("/api/logout", {})
+        except Exception:  # noqa: BLE001 - gone already
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    # ------------------------------------------------------------------ the pull (§8)
+
+    def pull(self) -> Pull:
+        removed = self._confirm_notices()
+        lst = self.lists.load()
+        return Pull(now_iso(), self._customers(lst), removed)
+
+    def usage(self) -> dict:
+        """The metering counters of this and earlier months ({months: [{month, update, customer}], plan})."""
+        return self.t.post("/api/v2/business/usage", {})
+
+    def _my_name(self) -> dict:
+        r = self.t.post("/api/v2/account/data", {})
+        if not r.get("data"):
+            return {}
+        profile = from_json(aead_open(derive(self._ak, "profile"), unb64(r["data"]), ("monster-profile:" + self.user_id).encode("ascii")))
+        n = profile.get("n") if isinstance(profile, dict) else None
+        return n if isinstance(n, dict) else {}
+
+    def _confirm_notices(self) -> list:
+        """Removal notices, each confirmed into the customer's sharing log (§7)."""
+        lst = self.lists.load()
+        notices = entries(lst, "nts")
+        if not notices:
+            return []
+        name = self._my_name()
+        done = []
+        for n in notices:
+            try:
+                to = self.lists.key_of(lst, str(n["o"]))
+                box = seal_box(to, "consent:" + str(n["o"]), to_json({"n": name}))
+                self.t.post("/api/v2/consent/add", {"user": n["o"], "counterpart": self.user_id, "action": "notice_seen", "name": b64(box)})
+                done.append(n)
+            except (ApiError, SecurityError, KeyError) as e:
+                log.warning("A removal notice could not be confirmed: %s", e)
+        ids = {str(n.get("m")) for n in done}
+
+        def drop(l):
+            l["nts"] = [x for x in l.get("nts") or [] if not (isinstance(x, dict) and str(x.get("m")) in ids)]
+        if done:
+            self.lists.update(drop)
+        return [Removal(str(n["o"]), n.get("ref"), n.get("c")) for n in done]
+
+    def _verify_key(self) -> bytes:
+        if self._attestation_key is None:
+            r = json.loads(self.t.get("/api/verify/key"))
+            bundle = unb64(r["bundle"])
+            if b64(fingerprint(bundle)) != r["fp"]:
+                raise SecurityError("attestation key")
+            self._attestation_key = bundle
+        return self._attestation_key
+
+    def _customers(self, lst: dict) -> list:
+        ins = entries(lst, "in")
+        if not ins:
+            return []
+        sync = self.t.post("/api/v2/sync", {"mailboxes": [{"m": e.get("m")} for e in ins]})
+        upserts = {str(u.get("mailbox")): u for u in sync.get("upserts") or [] if isinstance(u, dict)}
+        owners = self.lists.keys(lst, [str(e.get("o")) for e in ins])
+        group_keys = {}
+        for e in ins:
+            m, owner = str(e.get("m")), str(e.get("o"))
+            up, k = upserts.get(m), owners.get(owner)
+            if up is None or k is None or k.changed:
+                continue
+            context = "mailbox:" + m
+            try:
+                opened = self.lists.open_box(lst, context, unb64(up["wrappedKey"]))
+                group_keys[m] = from_json(opened.verified_by(k.bundle, context))
+            except Exception as x:  # noqa: BLE001 - this customer's card stays unavailable
+                log.warning("A mailbox key does not open: %s", x)
+        ids = sorted({g["p"] for g in group_keys.values() if isinstance(g, dict) and isinstance(g.get("p"), str)})
+        views = self.t.post("/api/v2/views/read", {"ids": ids}).get("views") or {} if ids else {}
+        out = []
+        for e in ins:
+            m = str(e.get("m"))
+            if m not in upserts:
+                continue  # the mailbox is gone: no longer a customer
+            g, contact = group_keys.get(m), None
+            view = views.get(g["p"]) if g else None
+            if g and view and view.get("keyVersion") == g.get("kv", 1):
+                try:
+                    opened = from_json(aead_open(unb64(g["k"]), unb64(view["data"]), view_aad(g["p"], g.get("kv", 1))))
+                    contact = opened.get("c") if isinstance(opened.get("c"), dict) else None
+                except Exception as x:  # noqa: BLE001
+                    log.warning("A view does not open: %s", x)
+            dr = e.get("dr") if isinstance(e.get("dr"), dict) else {}
+            c = Customer(str(e.get("o")), e.get("c"), dr.get("id"), dr.get("ref"), [], contact)
+            for f in dr.get("f") or []:
+                fld = Field(str(f.get("t", "")), f.get("e"), int(f.get("l", 0) or 0), str(f.get("s", "")))
+                try:
+                    fld.verified = attestation_level(fld.type, c.entry(fld), self._verify_key())
+                except Exception:  # noqa: BLE001 - the key could not be had: nothing is marked
+                    fld.verified = 0
+                c.fields.append(fld)
+            out.append(c)
+        return out

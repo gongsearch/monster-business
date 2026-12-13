@@ -1,0 +1,152 @@
+{
+ "about": "Match keys and hashes of attestations (docs/e2e-spec.md §7.13): server (VerificationTest), web (test/e2e/verify.test.js) and app (VerifyTest) must all give these.",
+ "norm": [
+  [
+   "Heidestraße 17",
+   "heidestrasse17"
+  ],
+  [
+   "HEIDESTRASSE 17",
+   "heidestrasse17"
+  ],
+  [
+   "Heidestr. 17",
+   "heidestrasse17"
+  ],
+  [
+   "Heidestr 17",
+   "heidestrasse17"
+  ],
+  [
+   "Str. des 17. Juni 4",
+   "strassedes17juni4"
+  ],
+  [
+   "Straße des 17. Juni 4",
+   "strassedes17juni4"
+  ],
+  [
+   "Astrastraße 1a",
+   "astrastrasse1a"
+  ],
+  [
+   "Köln",
+   "koeln"
+  ],
+  [
+   "KÖLN",
+   "koeln"
+  ],
+  [
+   "Koeln",
+   "koeln"
+  ],
+  [
+   "São Paulo",
+   "saopaulo"
+  ],
+  [
+   "Łódź",
+   "łodz"
+  ],
+  [
+   "Ærøskøbing",
+   "ærøskøbing"
+  ],
+  [
+   "Müller-Lüdenscheidt",
+   "muellerluedenscheidt"
+  ],
+  [
+   "MUSTER HANDELS GMBH",
+   "musterhandelsgmbh"
+  ],
+  [
+   "Muster Handels GmbH",
+   "musterhandelsgmbh"
+  ],
+  [
+   "Ｆｕｌｌｗｉｄｔｈ ５",
+   "fullwidth5"
+  ],
+  [
+   "Иванов",
+   "иванов"
+  ],
+  [
+   "山田 太郎",
+   "山田太郎"
+  ],
+  [
+   "İstanbul",
+   "istanbul"
+  ],
+  [
+   "O'Brien",
+   "obrien"
+  ],
+  [
+   "  spaced   out  ",
+   "spacedout"
+  ],
+  [
+   "",
+   ""
+  ]
+ ],
+ "name": [
+  [
+   [
+    "Erika",
+    "Mustermann"
+   ],
+   "erika|mustermann"
+  ],
+  [
+   [
+    "ERIKA ANNA",
+    "MUSTERMANN"
+   ],
+   "erika|mustermann"
+  ],
+  [
+   [
+    "Hans-Peter",
+    "Müller"
+   ],
+   "hanspeter|mueller"
+  ]
+ ],
+ "address": [
+  [
+   [
+    "HEIDESTRASSE 17",
+    "51147",
+    "KÖLN"
+   ],
+   "heidestrasse17|51147|koeln"
+  ],
+  [
+   [
+    "Heidestr. 17",
+    "51147",
+    "Köln"
+   ],
+   "heidestrasse17|51147|koeln"
+  ]
+ ],
+ "mail": [
+  [
+   "  Erika@Example.ORG ",
+   "erika@example.org"
+  ]
+ ],
+ "hash": [
+  {
+   "t": "mail",
+   "salt": "AAAAAAAAAAAAAAAAAAAAAA==",
+   "key": "erika@example.org",
+   "h": "yArxpzSmVttHmOuBz63p+JfCh914VfSrm2dJ7bWlk3s="
+  }
+ ]
+}

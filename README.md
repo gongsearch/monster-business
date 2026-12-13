@@ -1,0 +1,114 @@
+# monster-business (Java)
+
+The library a company's own systems use to fetch the data its customers share with it at mycontact.monster
+(protocol: `PROTOCOL.md`). Java 17 or newer. Also here: a Python package (`python/`) and a Docker image (`docker/`).
+
+The API key (company portal → API keys) opens the company's account key on your machine: your customers' data are
+decrypted here, never on our server. Treat the key like a password.
+
+## Build
+
+Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.0.0'`):
+
+```xml
+<dependency>
+  <groupId>monster.mycontact</groupId>
+  <artifactId>monster-business</artifactId>
+  <version>1.0.0</version>
+</dependency>
+```
+
+From the sources:
+
+    ./gradlew build      # tests, build/libs/monster-business-1.0.0.jar, and -all.jar: the command line with everything in it
+
+## Use from Java
+
+```java
+import monster.mycontact.business.*;
+
+try (MonsterBusiness monster = MonsterBusiness.login(System.getenv("MONSTER_API_KEY"))) {
+    Pull pull = monster.pull();
+    for (Customer c : pull.getCustomers()) {
+        // c.getUserId() is stable: the key in your systems. c.getRef(): the reference of your data request.
+        for (Field f : c.getFields()) {
+            JSONObject entry = c.entry(f);   // the shared entry answering this field, or null
+            int level = f.getVerified();     // 0 none, 1 mail confirmed by code, 2 eID or VIES (checked here)
+        }
+    }
+    for (Removal r : pull.getRemoved()) {
+        // r.getUserId() stopped sharing: delete their data unless the law requires you to keep them
+    }
+}
+```
+
+`pull()` returns all current customers each time. A customer who stops sharing appears once in `removed`; that pull
+confirms the notice into the customer's own sharing log.
+
+## Command line
+
+    MONSTER_API_KEY=mcm_… java -jar monster-business-1.0.0-all.jar pull [--out customers.json] [--state DIR]
+
+prints `{at, customers, removed}` as JSON, the same as the Python package. `--state` is where the list's rollback mark is kept: the client notices if the server ever
+hands out an older copy of the list. The default is `$MONSTER_STATE_DIR` or `~/.local/state/monster-business`.
+
+## Docker: the bridge
+
+For systems in any language: the bridge runs **at the company** and holds the API key. It serves the decrypted data as
+plain JSON on the company's own network. The data never reach mycontact.monster in the clear.
+
+    sh docker/build.sh                      # builds the image monster-business:1.0.0
+    docker run -d --name monster-bridge -p 127.0.0.1:8080:8080 -v monster-bridge:/data \
+      -e MONSTER_API_KEY=mcm_… -e MONSTER_BRIDGE_TOKEN=<at least 32 random characters> monster-business:1.0.0
+
+Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`:
+
+| Call | Answer |
+|---|---|
+| `POST /pull` | pulls now: `{at, customers, removed}` |
+| `GET /customers` | the result of the last pull (pulls first if there was none) |
+| `GET /removed?after=n` | the removal log from entry n on: `{entries: [{n, userId, ref, at}], last}` |
+| `GET /usage` | the metering counters |
+| `GET /health` | `{ok, version}`, without the token |
+
+**What to know:**
+- **Removals are reported once** by `/pull`. The bridge also keeps them in its log in the volume `/data`, so a caller
+  that missed an answer fetches them with `/removed?after=<last n it handled>`.
+- **The volume** also keeps the list's rollback mark. Keep it.
+- **Errors:** the server's answers come through with their status, e.g. 402 `credit_low` while the prepaid credit is
+  overdrawn.
+- **No TLS of its own:** run it on a private network or behind your reverse proxy, never reachable from the internet.
+- **Your webhook** (§9 of PROTOCOL.md) goes to your own system, which then calls `POST /pull`.
+- **Without Docker:** `java -jar monster-business-1.0.0-all.jar serve [--port 8080] [--host 0.0.0.0] [--state DIR]` does the
+  same.
+
+## Webhooks
+
+If you set a webhook in the portal, mycontact.monster calls it when something changed (the call carries no data):
+
+```java
+if (Webhooks.verify(secret, requestBody, request.getHeader("X-Monster-Signature"))) {
+    // pull now
+}
+```
+
+## Inside
+
+The library compiles the app's own client code (`mycontact.monster/src/main/java/.../e2e`, the files listed in
+`build.gradle`), so it reads sharing lists, keys and views exactly as the app does. Those files must stay free of
+Android: logging goes through `e2e/Log`, built-in keys through `e2e/Pins`, photo scaling through `Photos.normalizer`.
+
+## Other languages
+
+**Python:** the package in `python/` (`mycontact-monster-business`, `pip install ./python`) does the same as this
+library, with the command line `monster-business pull`; see `python/README.md`. Other languages can use the bridge
+above, or build a client of their own from `PROTOCOL.md`:
+
+`PROTOCOL.md` describes every step a company client does, byte by byte, and `vectors/` holds test vectors to check an
+implementation against: `vectors/check_vectors.py` is an independent check in Python written from that document alone
+(`python3 vectors/check_vectors.py`, needs pyca/cryptography 46+). The library's own test (`BusinessVectorsTest`) runs a
+whole pull against the same vectors; `MONSTER_WRITE_VECTORS=1 ./gradlew test` writes new ones.
+
+## License
+
+MIT (`LICENSE`): the library, the command line, the Python package and the Docker image.

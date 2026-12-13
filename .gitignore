@@ -1,0 +1,9 @@
+.gradle/
+build/
+.kotlin/
+*.iml
+.idea/
+__pycache__/
+python/dist/
+python/build/
+*.egg-info/

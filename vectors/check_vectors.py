@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""An independent check of business-v1.json, written from PROTOCOL.md alone (not from the library's code).
+
+It needs Python 3.10+ and pyca/cryptography 46 or newer (ML-KEM and ML-DSA):
+
+    python3 -m pip install "cryptography>=46"
+    python3 vectors/check_vectors.py [vectors/business-v1.json]
+
+Besides the single steps it runs a whole pull (PROTOCOL.md §8) against a stand-in server holding the scenario's state,
+so it is also a small example of a company client in Python. It is not a library: no error handling beyond what the
+checks need, no network.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+import uuid
+
+from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+
+# ---------------------------------------------------------------------- §2 encodings and primitives
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def unb64(text: str) -> bytes:
+    return base64.b64decode(text)
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def unb64url(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def canonical(value) -> str:
+    """Sorted keys, no spaces, UTF-8 as is (§2.1)."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def hmac_sha256(key: bytes, data: bytes) -> bytes:
+    return hmac.new(key, data, hashlib.sha256).digest()
+
+
+def hkdf(key: bytes, info: str) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info.encode()).derive(key)
+
+
+def derive(account_key: bytes, purpose: str) -> bytes:
+    return hmac_sha256(account_key, ("monster-account:" + purpose).encode())
+
+
+def aead_open(key: bytes, sealed: bytes, aad: bytes) -> bytes:
+    return AESGCM(key).decrypt(sealed[:12], sealed[12:], aad)
+
+
+def aead_seal(key: bytes, plaintext: bytes, aad: bytes) -> bytes:
+    nonce = os.urandom(12)
+    return nonce + AESGCM(key).encrypt(nonce, plaintext, aad)
+
+
+# ---------------------------------------------------------------------- §3 identities, signatures, boxes
+
+XWING_LABEL = b"\\.//^\\"  # 5c 2e 2f 2f 5e 5c
+
+
+class Identity:
+    """An account's key pairs, from the 32-byte identity seed (§3.1)."""
+
+    def __init__(self, seed: bytes):
+        self.seed = seed
+        expanded = hashlib.shake_256(hkdf(seed, "monster-xwing-v1")).digest(96)
+        self.mlkem = MLKEM768PrivateKey.from_seed_bytes(expanded[:64])
+        self.x25519 = X25519PrivateKey.from_private_bytes(expanded[64:])
+        self.x25519_public = self.x25519.public_key().public_bytes_raw()
+        self.ed25519 = Ed25519PrivateKey.from_private_bytes(hkdf(seed, "monster-ed25519-v1"))
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+        self.mldsa = MLDSA65PrivateKey.from_seed_bytes(hkdf(seed, "monster-mldsa65-v1"))
+        self.bundle = (b"\x01" + self.mlkem.public_key().public_bytes_raw() + self.x25519_public
+                       + self.ed25519.public_key().public_bytes_raw() + self.mldsa.public_key().public_bytes_raw())
+        self.fingerprint = hashlib.sha256(self.bundle).digest()
+
+    def decapsulate(self, ct: bytes) -> bytes:
+        """X-Wing decapsulation (draft-connolly-cfrg-xwing-kem)."""
+        ct_m, ct_x = ct[:1088], ct[1088:1120]
+        ss_m = self.mlkem.decapsulate(ct_m)
+        ss_x = self.x25519.exchange(X25519PublicKey.from_public_bytes(ct_x))
+        return hashlib.sha3_256(ss_m + ss_x + ct_x + self.x25519_public + XWING_LABEL).digest()
+
+
+def bundle_parts(bundle: bytes):
+    if len(bundle) != 3201 or bundle[0] != 1:
+        raise ValueError("not a public bundle")
+    return bundle[1:1217], bundle[1217:1249], bundle[1249:3201]  # X-Wing, Ed25519, ML-DSA-65
+
+
+def frame(context: str, recipient_fp: bytes, message: bytes) -> bytes:
+    ctx = context.encode("ascii")
+    return b"monster-sig-v1" + len(ctx).to_bytes(2, "big") + ctx + recipient_fp + message
+
+
+def verify(bundle: bytes, context: str, recipient_fp: bytes, message: bytes, signature: bytes) -> bool:
+    """Both halves of the hybrid signature must hold (§3.3)."""
+    if len(signature) != 64 + 3309:
+        return False
+    _, ed, ml = bundle_parts(bundle)
+    framed = frame(context, recipient_fp, message)
+    try:
+        Ed25519PublicKey.from_public_bytes(ed).verify(signature[:64], framed)
+        MLDSA65PublicKey.from_public_bytes(ml).verify(signature[64:], framed)
+        return True
+    except InvalidSignature:
+        return False
+
+
+def box_open(me: Identity, context: str, box: bytes):
+    """(plaintext, sender fingerprint or None, signature or None) (§3.4)."""
+    if len(box) < 1 + 1120 + 29 or box[0] != 1:
+        raise ValueError("not a box")
+    secret = me.decapsulate(box[1:1121])
+    label = ("monster-box-v1:" + context).encode()
+    inner = aead_open(hkdf(secret, "monster-box-v1:" + context), box[1121:], label)
+    if inner[0] == 0:
+        return inner[1:], None, None
+    if inner[0] != 1 or len(inner) < 1 + 32 + 3373:
+        raise ValueError("damaged box")
+    return inner[1 + 32 + 3373:], inner[1:33], inner[33:33 + 3373]
+
+
+def box_seal(recipient_bundle: bytes, context: str, plaintext: bytes) -> bytes:
+    """An unsigned box (the consent name, §7)."""
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PublicKey
+    xwing, _, _ = bundle_parts(recipient_bundle)
+    pk_m, pk_x = xwing[:1184], xwing[1184:]
+    ss_m, ct_m = MLKEM768PublicKey.from_public_bytes(pk_m).encapsulate()
+    ephemeral = X25519PrivateKey.generate()
+    ct_x = ephemeral.public_key().public_bytes_raw()
+    ss_x = ephemeral.exchange(X25519PublicKey.from_public_bytes(pk_x))
+    secret = hashlib.sha3_256(ss_m + ss_x + ct_x + pk_x + XWING_LABEL).digest()
+    label = ("monster-box-v1:" + context).encode()
+    return b"\x01" + ct_m + ct_x + aead_seal(hkdf(secret, "monster-box-v1:" + context), b"\x00" + plaintext, label)
+
+
+def view_aad(view_id: str, key_version: int) -> bytes:
+    return uuid.UUID(view_id).bytes + key_version.to_bytes(4, "big")
+
+
+# ---------------------------------------------------------------------- §6 attestations
+
+def norm(x: str) -> str:
+    s = unicodedata.normalize("NFKC", x).lower()
+    s = s.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
+    s = "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.category(c).startswith("M"))
+    s = re.sub(r"str\.?(?![^\W\d_])", "strasse", s)
+    return "".join(c for c in s if c.isalpha() or c.isnumeric())
+
+
+def match_key(t: str, v: dict):
+    def val(k):
+        x = v.get(k)
+        return x if isinstance(x, str) and x != "" else None
+    if t == "mail":
+        return val("a").strip().lower() if val("a") else None
+    if t == "name":
+        return norm(val("g").strip().split()[0]) + "|" + norm(val("f")) if val("g") and val("f") else None
+    if t == "birthday":
+        return val("d") if val("d") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", val("d")) else None
+    if t == "address":
+        return norm(val("s")) + "|" + norm(val("pc") or "") + "|" + norm(val("c")) if val("s") and val("c") else None
+    if t == "company":
+        return norm(val("c")) if val("c") else None
+    return None
+
+
+def vf_hash(t: str, salt: str, key: str) -> str:
+    return b64(hashlib.sha256(("monster-vf-v1\n" + t + "\n" + salt + "\n" + key).encode()).digest())
+
+
+def level(t: str, value, attestation_bundle: bytes) -> int:
+    """The highest level of the value's valid attestations of type t (0: none)."""
+    if not isinstance(value, dict) or t == "phone":
+        return 0
+    key = match_key(t, value)
+    best = 0
+    for a in (value.get("vf") or [])[:5]:
+        try:
+            st = json.loads(a["st"])
+            if st.get("v") != 1 or st.get("t") != t or vf_hash(t, a["s"], key or "") != st.get("h") or key is None:
+                continue
+            if verify(attestation_bundle, "monster-attestation", bytes(32), a["st"].encode(), unb64(a["sg"])):
+                best = max(best, int(st.get("l", 0)))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return best
+
+
+# ---------------------------------------------------------------------- the single steps
+
+def check_steps(v: dict):
+    ids = v["ids"]
+    company_id = ids["company"]
+    k = v["apiKey"]
+    m = re.fullmatch(r"mcm_([A-Za-z0-9_-]{8,24})\.([A-Za-z0-9_-]{43})", k["key"])
+    assert m and m.group(1) == k["id"]
+    secret = unb64url(m.group(2))
+    auth = hmac_sha256(secret, b"monster-bkey:auth")
+    wrap_key = hmac_sha256(secret, b"monster-bkey:wrap")
+    assert auth.hex() == k["authHex"] and wrap_key.hex() == k["wrapKeyHex"]
+    assert k["loginBody"] == {"key": k["id"] + "." + b64(auth)}
+
+    lg = v["login"]
+    r = lg["response"]
+    ak = aead_open(wrap_key, unb64(r["wrap"]), ("monster-bkey:" + k["id"]).encode())
+    assert ak.hex() == lg["accountKeyHex"]
+    wrapped = unb64(r["identity"])
+    assert wrapped[0] == 1
+    seed = aead_open(derive(ak, "identity"), wrapped[1:], ("monster-identity:" + company_id).encode())
+    assert seed.hex() == lg["identitySeedHex"]
+    me = Identity(seed)
+    assert b64(me.bundle) == r["publicKey"], "the bundle derived from the seed differs from the server's"
+    assert me.fingerprint.hex() == lg["fingerprintHex"] and b64url(me.fingerprint) == lg["fingerprintUrl"]
+
+    p = v["profile"]
+    assert aead_open(derive(ak, "profile"), unb64(p["data"]), p["aad"].encode()).decode() == p["plaintext"]
+    li = v["list"]
+    assert aead_open(derive(ak, "connections"), unb64(li["data"]), li["aad"].encode()).decode() == li["plaintext"]
+
+    anna = unb64(v["scenario"]["server"]["keys"][ids["anna"]])
+    ie = v["inboxEvent"]
+    text, sender, sig = box_open(me, ie["context"], unb64(ie["data"]))
+    assert sender == hashlib.sha256(anna).digest() and sender.hex() == ie["senderFingerprintHex"]
+    assert frame(ie["context"], me.fingerprint, text).hex() == ie["signatureFrameHex"]
+    assert verify(anna, ie["context"], me.fingerprint, text, sig) and text.decode() == ie["plaintext"]
+    mk = v["mailboxKey"]
+    text, sender, sig = box_open(me, mk["context"], unb64(mk["data"]))
+    assert verify(anna, mk["context"], me.fingerprint, text, sig) and text.decode() == mk["plaintext"]
+    group = json.loads(text)
+    vw = v["view"]
+    assert view_aad(vw["id"], vw["keyVersion"]).hex() == vw["aadHex"]
+    assert aead_open(unb64(group["k"]), unb64(vw["data"]), view_aad(group["p"], group["kv"])).decode() == vw["plaintext"]
+
+    at = v["attestation"]
+    att = unb64(at["key"]["bundle"])
+    assert b64(hashlib.sha256(att).digest()) == at["key"]["fp"]
+    assert match_key("mail", {"a": at["value"]}) == at["matchKey"]
+    assert vf_hash(at["type"], at["s"], at["matchKey"]) == at["h"] == json.loads(at["st"])["h"]
+    assert verify(att, "monster-attestation", bytes(32), at["st"].encode(), unb64(at["sg"]))
+    for raw, want in at["norm"]:
+        assert norm(raw) == want, (raw, norm(raw), want)
+
+    cn = v["consentName"]
+    ben = Identity(bytes.fromhex(cn["recipientSeedHex"]))
+    text, sender, _ = box_open(ben, cn["context"], unb64(cn["data"]))
+    assert sender is None and text.decode() == cn["plaintext"]
+    mine = box_seal(ben.bundle, cn["context"], cn["plaintext"].encode())  # sealing, opened again
+    assert box_open(ben, cn["context"], mine)[0].decode() == cn["plaintext"]
+
+    w = v["webhook"]
+    assert hmac.compare_digest(hmac_sha256(w["secret"].encode(), w["body"].encode()).hex(), w["signature"])
+
+    n = v["negative"]
+    text, sender, sig = box_open(me, ie["context"], unb64(n["forgedInboxEvent"]["data"]))
+    assert sender != hashlib.sha256(anna).digest() or not verify(anna, ie["context"], me.fingerprint, text, sig)
+    for case, call in (("wrongContext", lambda: box_open(me, n["wrongContext"]["context"], unb64(n["wrongContext"]["data"]))),
+                       ("wrongKeyVersion", lambda: aead_open(unb64(group["k"]), unb64(n["wrongKeyVersion"]["data"]),
+                                                             bytes.fromhex(n["wrongKeyVersion"]["aadHex"])))):
+        try:
+            call()
+            raise AssertionError(case + " opened")
+        except InvalidTag:
+            pass
+    assert hmac_sha256(w["secret"].encode(), n["webhook"]["body"].encode()).hex() != n["webhook"]["signature"]
+
+
+# ---------------------------------------------------------------------- §8 a whole pull
+
+class Stand:
+    """The stand-in server of PROTOCOL.md §10."""
+
+    def __init__(self, state: dict):
+        self.s = json.loads(json.dumps(state))
+        self.consents, self.applied = [], []
+
+    def post(self, path: str, body: dict) -> dict:
+        s = self.s
+        if path == "/api/b/v1/login":
+            return s["login"]
+        if path == "/api/v2/account/data":
+            return s["accountData"]
+        if path == "/api/v2/list/get":
+            return {"data": s["list"]["data"], "version": s["list"]["version"], "inbox": s["inbox"]}
+        if path == "/api/v2/list/put":
+            if body["version"] != s["list"]["version"]:
+                return {"rc": 5, "version": s["list"]["version"]}
+            s["list"] = {"data": body["data"], "version": s["list"]["version"] + 1}
+            s["inbox"] = [e for e in s["inbox"] if e["id"] not in body.get("applied", [])]
+            self.applied += body.get("applied", [])
+            return {"rc": 0, "version": s["list"]["version"]}
+        if path == "/api/v2/keys":
+            return {"keys": {i: s["keys"][i] for i in body["ids"] if i in s["keys"]}, "rot": {}, "gone": []}
+        if path == "/api/v2/sync":
+            ups = [s["mailboxes"][x["m"]] for x in body["mailboxes"] if x["m"] in s["mailboxes"]]
+            return {"upserts": ups, "deletes": [], "retry": [], "cursor": "c1", "full": True}
+        if path == "/api/v2/views/read":
+            return {"views": {i: s["views"][i] for i in body["ids"] if i in s["views"]}}
+        if path == "/api/v2/consent/add":
+            self.consents.append(body)
+            return {}
+        if path == "/api/logout":
+            return {}
+        raise AssertionError("not a route of a company client: " + path)
+
+    def get(self, path: str) -> bytes:
+        assert path == "/api/verify/key"
+        return json.dumps(self.s["verifyKey"]).encode()
+
+
+EVENT_MAX_AGE = 180 * 86400000
+
+
+class Client:
+    """The steps of §4–§8, as short as the checks allow."""
+
+    def __init__(self, server: Stand, api_key: str):
+        m = re.fullmatch(r"mcm_([A-Za-z0-9_-]{8,24})\.([A-Za-z0-9_-]{43})", api_key)
+        key_id, secret = m.group(1), unb64url(m.group(2))
+        self.t = server
+        r = server.post("/api/b/v1/login", {"key": key_id + "." + b64(hmac_sha256(secret, b"monster-bkey:auth"))})
+        self.user = r["userid"]
+        self.ak = aead_open(hmac_sha256(secret, b"monster-bkey:wrap"), unb64(r["wrap"]), ("monster-bkey:" + key_id).encode())
+        wrapped = unb64(r["identity"])
+        self.me = Identity(aead_open(derive(self.ak, "identity"), wrapped[1:], ("monster-identity:" + self.user).encode()))
+        assert b64(self.me.bundle) == r["publicKey"]
+        self.mark = 0  # §5.1: the highest lv seen (kept on disk by a real client)
+
+    # §5 the list
+    def _open_list(self, data):
+        lst = json.loads(aead_open(derive(self.ak, "connections"), unb64(data), ("monster-list:" + self.user).encode()))
+        assert lst.get("lv", 0) >= self.mark, "list_rollback"
+        self.mark = lst.get("lv", 0)
+        for part in ("in", "out", "req", "sent", "inv"):
+            lst.setdefault(part, [])
+        lst.setdefault("fps", {})
+        return lst
+
+    def bundles(self, lst, ids):
+        r = self.t.post("/api/v2/keys", {"ids": sorted(set(ids))})
+        out = {}
+        for i, enc in r["keys"].items():
+            fp = b64url(hashlib.sha256(unb64(enc)).digest())
+            pinned = lst["fps"].get(i)
+            if pinned is None:
+                lst["fps"][i] = fp
+            elif pinned != fp:
+                continue  # changed key without a rotation statement: not used (§5.4)
+            out[i] = unb64(enc)
+        return out
+
+    def _merge(self, lst, inbox, now):
+        applied, opened = [], []
+        for e in inbox:
+            try:
+                text, sender, sig = box_open(self.me, "inbox:" + self.user, unb64(e["data"]))
+                opened.append((e["id"], json.loads(text), sender, sig, text))
+            except Exception:
+                applied.append(e["id"])  # unreadable: dropped
+        senders = self.bundles(lst, [o[1].get("f", "") for o in opened])
+        for eid, ev, sender, sig, text in opened:
+            b = senders.get(ev.get("f"))
+            if b is None or sender != hashlib.sha256(b).digest() or not verify(b, "inbox:" + self.user, self.me.fingerprint, text, sig):
+                applied.append(eid)  # not from its sender: dropped
+                continue
+            i, t = ev.get("i"), ev.get("t")
+            if not i or not isinstance(t, (int, float)) or i in lst.get("ev", {}) or t < now - EVENT_MAX_AGE or t <= lst.get("evf", 0):
+                applied.append(eid)  # replayed or too old
+                continue
+            if self._apply(lst, ev, ev["f"], now):
+                lst.setdefault("ev", {})[i] = min(int(t), now)
+                applied.append(eid)
+        return applied
+
+    def _apply(self, lst, ev, sender, now):
+        if ev.get("type") == "shared":
+            if ev.get("o") != sender:
+                return True
+            if not any(x.get("m") == ev.get("m") for x in lst["in"]):
+                entry = {"m": ev["m"], "o": sender, "c": ev.get("c", "")}
+                if isinstance(ev.get("dr"), dict):
+                    entry["dr"] = ev["dr"]
+                entry["b"] = [b["id"] for b in lst.get("ab", []) if b.get("auto")]
+                lst["in"].append(entry)
+            return True
+        if ev.get("type") == "removed":
+            entry = next((x for x in lst["in"] if x.get("m") == ev.get("m")), None)
+            if entry and entry.get("o") == sender:
+                lst["in"].remove(entry)
+                lst.setdefault("nts", []).append({"m": entry["m"], "o": sender, "ref": (entry.get("dr") or {}).get("ref"),
+                                                  "c": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            return True
+        return False  # not a company's event: it stays in the inbox for the web portal
+
+    def update(self, change=None):
+        for _ in range(10):
+            r = self.t.post("/api/v2/list/get", {})
+            lst = self._open_list(r["data"])
+            applied = self._merge(lst, r.get("inbox", []), int(time.time() * 1000))
+            if change:
+                change(lst)
+            lst["lv"] = lst.get("lv", 0) + 1
+            data = b64(aead_seal(derive(self.ak, "connections"), canonical(lst).encode(), ("monster-list:" + self.user).encode()))
+            w = self.t.post("/api/v2/list/put", {"data": data, "version": r["version"], "applied": applied})
+            if w["rc"] == 0:
+                self.mark = lst["lv"]
+                return lst
+        raise RuntimeError("conflict")
+
+    # §8 the pull
+    def pull(self):
+        lst = self.update()
+        removed = []
+        if lst.get("nts"):
+            prof = self.t.post("/api/v2/account/data", {})
+            name = json.loads(aead_open(derive(self.ak, "profile"), unb64(prof["data"]), ("monster-profile:" + self.user).encode())).get("n", {})
+            for n in lst["nts"]:
+                to = self.bundles(lst, [n["o"]])[n["o"]]
+                box = box_seal(to, "consent:" + n["o"], canonical({"n": name}).encode())
+                self.t.post("/api/v2/consent/add", {"user": n["o"], "counterpart": self.user, "action": "notice_seen", "name": b64(box)})
+                removed.append({"userId": n["o"], "ref": n.get("ref"), "at": n.get("c")})
+            done = {n["m"] for n in lst["nts"]}
+            lst = self.update(lambda l: l.__setitem__("nts", [x for x in l.get("nts", []) if x["m"] not in done]))
+        owners = self.bundles(lst, [e["o"] for e in lst["in"]])
+        sync = self.t.post("/api/v2/sync", {"mailboxes": [{"m": e["m"]} for e in lst["in"]]})
+        ups = {u["mailbox"]: u for u in sync["upserts"]}
+        keys = {}
+        for e in lst["in"]:
+            u, b = ups.get(e["m"]), owners.get(e["o"])
+            if not u or not b:
+                continue
+            text, sender, sig = box_open(self.me, "mailbox:" + e["m"], unb64(u["wrappedKey"]))
+            if sender == hashlib.sha256(b).digest() and verify(b, "mailbox:" + e["m"], self.me.fingerprint, text, sig):
+                keys[e["m"]] = json.loads(text)
+        views = self.t.post("/api/v2/views/read", {"ids": sorted({k["p"] for k in keys.values()})})["views"]
+        att = json.loads(self.t.get("/api/verify/key"))
+        att_bundle = unb64(att["bundle"])
+        assert b64(hashlib.sha256(att_bundle).digest()) == att["fp"]
+        customers = []
+        for e in lst["in"]:
+            if e["m"] not in ups:
+                continue  # the mailbox is gone (revoked or expired): not a customer any more
+            k, contact = keys.get(e["m"]), None
+            vw = views.get(k["p"]) if k else None
+            if vw and vw["keyVersion"] == k["kv"]:
+                contact = json.loads(aead_open(unb64(k["k"]), unb64(vw["data"]), view_aad(k["p"], k["kv"])))["c"]
+            dr = e.get("dr") or {}
+
+            def entry(i):
+                if contact is None or i is None:
+                    return None
+                if i == "n":
+                    return contact.get("n")
+                return next((x for part in ("m", "p", "a", "e") for x in contact.get(part, []) if x.get("id") == i), None)
+            fields = [{"t": f["t"], "e": f["e"], "l": f["l"], "s": f["s"], "verified": level(f["t"], entry(f["e"]), att_bundle)}
+                      for f in dr.get("f", [])]
+            customers.append({"userId": e["o"], "since": e.get("c"), "request": dr.get("id"), "ref": dr.get("ref"),
+                              "fields": fields, "contact": contact})
+        return {"customers": customers, "removed": removed}, lst
+
+
+def check_scenario(v: dict):
+    sc = v["scenario"]
+    server = Stand(sc["server"])
+    client = Client(server, sc["apiKey"])
+    got, lst = client.pull()
+    want = sc["expect"]
+    assert canonical(got["customers"]) == canonical(want["pull"]["customers"]), "customers differ"
+    assert [{"userId": r["userId"], "ref": r["ref"]} for r in got["removed"]] == want["pull"]["removed"]
+    assert sorted(server.applied) == sorted(want["inboxApplied"]) and not server.s["inbox"]
+    assert [{k: c[k] for k in ("user", "counterpart", "action")} for c in server.consents] == \
+        [{k: c[k] for k in ("user", "counterpart", "action")} for c in want["consent"]]
+    wl = want["list"]
+    final = json.loads(aead_open(derive(client.ak, "connections"), unb64(server.s["list"]["data"]), ("monster-list:" + client.user).encode()))
+    assert canonical(final["in"]) == canonical(wl["in"]) and final.get("nts", []) == wl["nts"]
+    assert final["fps"] == wl["fps"] and sorted(final["ev"]) == sorted(wl["ev"]) and final["x-web"] == wl["x-web"]
+
+
+def check_match_keys(m: dict):
+    for raw, want in m["norm"]:
+        assert norm(raw) == want, (raw, norm(raw), want)
+    for (g, f), want in m["name"]:
+        assert match_key("name", {"g": g, "f": f}) == want
+    for (s, pc, c), want in m["address"]:
+        assert match_key("address", {"s": s, "pc": pc, "c": c}) == want
+    for raw, want in m["mail"]:
+        assert match_key("mail", {"a": raw}) == want
+    for h in m["hash"]:
+        assert vf_hash(h["t"], h["salt"], h["key"]) == h["h"]
+
+
+if __name__ == "__main__":
+    path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "business-v1.json")
+    with open(path, encoding="utf-8") as f:
+        vectors = json.load(f)
+    with open(os.path.join(os.path.dirname(path), "match-keys.json"), encoding="utf-8") as f:
+        check_match_keys(json.load(f))
+    print("match keys: ok")
+    check_steps(vectors)
+    print("single steps: ok")
+    check_scenario(vectors)
+    print("whole pull: ok")

@@ -1,0 +1,265 @@
+"""The package against the test vectors of PROTOCOL.md (../vectors) and the cases they do not cover yet.
+
+    python3 -m unittest discover -s tests
+"""
+import copy
+import json
+import os
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+from monster_business import ApiError, MemoryMarks, MonsterBusiness, SecurityError, verify_webhook
+from monster_business.crypto import (Identity, aead_open, attestation_level, b64, b64url, derive, fingerprint, hkdf, match_key, norm,
+                                     unb64, vf_hash)
+from monster_business.lists import Lists
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VECTORS = os.path.join(HERE, "..", "..", "vectors")
+
+
+def load(name):
+    with open(os.path.join(VECTORS, name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+class Stand:
+    """The stand-in server of PROTOCOL.md §10."""
+
+    def __init__(self, state):
+        self.s = copy.deepcopy(state)
+        self.s.setdefault("rot", {})
+        self.consents, self.applied, self.calls = [], [], []
+
+    def post(self, path, body):
+        self.calls.append(path)
+        s = self.s
+        if path == "/api/b/v1/login":
+            return s["login"]
+        if path == "/api/logout":
+            return {}
+        if path == "/api/v2/account/data":
+            return s["accountData"]
+        if path == "/api/v2/list/get":
+            return {"data": s["list"]["data"], "version": s["list"]["version"], "inbox": copy.deepcopy(s["inbox"])}
+        if path == "/api/v2/list/put":
+            if body["version"] != s["list"]["version"]:
+                return {"rc": 5, "version": s["list"]["version"]}
+            s["list"] = {"data": body["data"], "version": s["list"]["version"] + 1}
+            s["inbox"] = [e for e in s["inbox"] if e["id"] not in body["applied"]]
+            self.applied += body["applied"]
+            return {"rc": 0, "version": s["list"]["version"]}
+        if path == "/api/v2/keys":
+            return {"keys": {i: s["keys"][i] for i in body["ids"] if i in s["keys"]},
+                    "rot": {i: s["rot"][i] for i in body["ids"] if i in s["rot"]}, "gone": []}
+        if path == "/api/v2/sync":
+            return {"upserts": [s["mailboxes"][x["m"]] for x in body["mailboxes"] if x["m"] in s["mailboxes"]],
+                    "deletes": [], "retry": [], "cursor": "c1", "full": True}
+        if path == "/api/v2/views/read":
+            return {"views": {i: s["views"][i] for i in body["ids"] if i in s["views"]}}
+        if path == "/api/v2/consent/add":
+            self.consents.append(body)
+            return {}
+        raise AssertionError("not a route of a company client: " + path)
+
+    def get(self, path):
+        assert path == "/api/verify/key"
+        return json.dumps(self.s["verifyKey"]).encode()
+
+
+def canonical(v):
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+class VectorsTest(unittest.TestCase):
+    v = load("business-v1.json")
+
+    def test_match_keys(self):
+        m = load("match-keys.json")
+        for raw, want in m["norm"]:
+            self.assertEqual(want, norm(raw), raw)
+        for (g, f), want in m["name"]:
+            self.assertEqual(want, match_key("name", {"g": g, "f": f}))
+        for (s, pc, c), want in m["address"]:
+            self.assertEqual(want, match_key("address", {"s": s, "pc": pc, "c": c}))
+        for raw, want in m["mail"]:
+            self.assertEqual(want, match_key("mail", {"a": raw}))
+        for h in m["hash"]:
+            self.assertEqual(h["h"], vf_hash(h["t"], h["salt"], h["key"]))
+
+    def test_identity(self):
+        lg = self.v["login"]
+        me = Identity(bytes.fromhex(lg["identitySeedHex"]))
+        self.assertEqual(lg["xwingSeedHex"], hkdf(me.seed, "monster-xwing-v1").hex())
+        self.assertEqual(lg["response"]["publicKey"], b64(me.bundle))
+        self.assertEqual(lg["fingerprintUrl"], b64url(me.fingerprint))
+
+    def test_attestation(self):
+        a = self.v["attestation"]
+        key = unb64(a["key"]["bundle"])
+        entry = {"a": a["value"], "vf": [{"st": a["st"], "sg": a["sg"], "s": a["s"]}]}
+        self.assertEqual(1, attestation_level("mail", entry, key))
+        self.assertEqual(0, attestation_level("mail", dict(entry, a="other@example.org"), key))
+        self.assertEqual(0, attestation_level("name", entry, key))
+
+    def test_negative(self):
+        me = Identity(bytes.fromhex(self.v["login"]["identitySeedHex"]))
+        anna = unb64(self.v["scenario"]["server"]["keys"][self.v["ids"]["anna"]])
+        n = self.v["negative"]
+        forged = me.open_box(self.v["inboxEvent"]["context"], unb64(n["forgedInboxEvent"]["data"]))
+        with self.assertRaises(SecurityError):
+            forged.verified_by(anna, self.v["inboxEvent"]["context"])
+        with self.assertRaises(Exception):
+            me.open_box(n["wrongContext"]["context"], unb64(n["wrongContext"]["data"]))
+
+    def test_webhook(self):
+        w = self.v["webhook"]
+        self.assertFalse(verify_webhook(w["secret"], w["body"].encode(), w["signature"]))  # from 2026: too old now
+        self.assertTrue(verify_webhook(w["secret"], w["body"].encode(), w["signature"], max_age=timedelta(days=36500)))
+        n = self.v["negative"]["webhook"]
+        self.assertFalse(verify_webhook(w["secret"], n["body"].encode(), n["signature"], max_age=timedelta(days=36500)))
+        from monster_business.crypto import hmac_sha256
+        body = json.dumps({"type": "update", "at": datetime.now(timezone.utc).isoformat()}).encode()
+        self.assertTrue(verify_webhook("s3cret", body, hmac_sha256(b"s3cret", body).hex()))
+
+    def test_scenario(self):
+        sc = self.v["scenario"]
+        server = Stand(sc["server"])
+        with MonsterBusiness.login(sc["apiKey"], transport=server) as monster:
+            pull = monster.pull().to_json()
+            ak = monster._ak
+        want = sc["expect"]
+        self.assertEqual(canonical(want["pull"]["customers"]), canonical(pull["customers"]))
+        self.assertEqual(want["pull"]["removed"], [{"userId": r["userId"], "ref": r["ref"]} for r in pull["removed"]])
+        self.assertEqual(sorted(want["inboxApplied"]), sorted(server.applied))
+        self.assertEqual([], server.s["inbox"])
+        self.assertEqual([(c["user"], c["counterpart"], c["action"]) for c in want["consent"]],
+                         [(c["user"], c["counterpart"], c["action"]) for c in server.consents])
+        # the consent box opens for Ben and names the company
+        ben = Identity(bytes.fromhex(self.v["consentName"]["recipientSeedHex"]))
+        opened = ben.open_box("consent:" + self.v["ids"]["ben"], unb64(server.consents[0]["name"]))
+        self.assertFalse(opened.signed)
+        self.assertEqual(want["consent"][0]["name"], json.loads(opened.plaintext))
+        company = self.v["ids"]["company"]
+        final = json.loads(aead_open(derive(ak, "connections"), unb64(server.s["list"]["data"]), ("monster-list:" + company).encode()))
+        wl = want["list"]
+        self.assertEqual(canonical(wl["in"]), canonical(final["in"]))
+        self.assertEqual(wl["nts"], final.get("nts", []))
+        self.assertEqual(wl["fps"], final["fps"])
+        self.assertEqual(sorted(wl["ev"]), sorted(final["ev"]))
+        self.assertEqual(wl["x-web"], final["x-web"])
+        self.assertIn("/api/logout", server.calls)
+
+    def test_second_pull_is_quiet(self):
+        sc = self.v["scenario"]
+        server = Stand(sc["server"])
+        marks = MemoryMarks()
+        with MonsterBusiness.login(sc["apiKey"], transport=server, marks=marks) as monster:
+            monster.pull()
+            again = monster.pull().to_json()
+        self.assertEqual([], again["removed"])
+        self.assertEqual(1, len(again["customers"]))
+        self.assertEqual(1, len(server.consents))
+
+    def test_rollback_is_refused(self):
+        sc = self.v["scenario"]
+        server = Stand(sc["server"])
+        old = copy.deepcopy(server.s["list"])
+        marks = MemoryMarks()
+        with MonsterBusiness.login(sc["apiKey"], transport=server, marks=marks) as monster:
+            monster.pull()
+            server.s["list"] = {"data": old["data"], "version": server.s["list"]["version"]}  # the server hands out the old list
+            with self.assertRaises(SecurityError):
+                monster.pull()
+            server.s["list"] = {"data": None, "version": server.s["list"]["version"]}
+            with self.assertRaises(SecurityError):
+                monster.pull()
+
+
+class KeyChangeTest(unittest.TestCase):
+    """Rotation statements (§5.4), which the vectors do not cover yet."""
+    v = load("business-v1.json")
+
+    @staticmethod
+    def _sign(seed: bytes, context: str, recipient_fp: bytes, message: bytes) -> bytes:
+        from monster_business.crypto import _frame
+        framed = _frame(context, recipient_fp, message)
+        ed = Ed25519PrivateKey.from_private_bytes(hkdf(seed, "monster-ed25519-v1")).sign(framed)
+        ml = MLDSA65PrivateKey.from_seed_bytes(hkdf(seed, "monster-mldsa65-v1")).sign(framed)
+        return ed + ml
+
+    def _pull(self, rot_for_ben):
+        """Ben's key changed after he was pinned; the scenario's inbox has his removal, signed with the old key."""
+        sc = self.v["scenario"]
+        server = Stand(sc["server"])
+        ids = self.v["ids"]
+        old_seed = bytes.fromhex(self.v["consentName"]["recipientSeedHex"])
+        new = Identity(os.urandom(32))
+        server.s["keys"][ids["ben"]] = b64(new.bundle)
+        if rot_for_ben is not None:
+            server.s["rot"][ids["ben"]] = rot_for_ben(old_seed, new)
+        with MonsterBusiness.login(sc["apiKey"], transport=server) as monster:
+            pull = monster.pull().to_json()
+            ak = monster._ak
+        final = json.loads(aead_open(derive(ak, "connections"), unb64(server.s["list"]["data"]), ("monster-list:" + ids["company"]).encode()))
+        return server, pull, final, new
+
+    def test_changed_key_waits(self):
+        server, pull, final, _ = self._pull(None)
+        ids = self.v["ids"]
+        # the removal is signed by Ben's old key, but his key changed without a statement: it waits in the inbox
+        self.assertEqual(1, len(server.s["inbox"]))
+        self.assertEqual([], pull["removed"])
+        self.assertEqual(self.v["scenario"]["expect"]["list"]["fps"][ids["ben"]], final["fps"][ids["ben"]])
+        self.assertTrue(any(e["o"] == ids["ben"] for e in final["in"]))
+
+    def test_rotation_is_followed(self):
+        def statement(old_seed, new):
+            old = Identity(old_seed)
+            return [b64(old.bundle + self._sign(old_seed, "rotate", old.fingerprint, new.bundle))]
+        server, pull, final, new = self._pull(statement)
+        ids = self.v["ids"]
+        self.assertEqual(b64url(new.fingerprint), final["fps"][ids["ben"]])
+        self.assertEqual(1, final["rtd"][ids["ben"]])
+        # the removal was signed with the old key: after the re-pin it no longer verifies and is dropped
+        self.assertEqual([], server.s["inbox"])
+
+    def test_forged_rotation_is_refused(self):
+        def statement(old_seed, new):
+            old = Identity(old_seed)
+            other = os.urandom(32)  # signed by someone else, not by Ben's old key
+            return [b64(old.bundle + self._sign(other, "rotate", old.fingerprint, new.bundle))]
+        server, pull, final, _ = self._pull(statement)
+        ids = self.v["ids"]
+        self.assertNotIn(ids["ben"], final.get("rtd", {}))
+        self.assertEqual(1, len(server.s["inbox"]))
+
+
+class LoginTest(unittest.TestCase):
+    v = load("business-v1.json")
+
+    def test_not_a_key(self):
+        with self.assertRaises(ValueError):
+            MonsterBusiness.login("mcm_short.x", transport=Stand(self.v["scenario"]["server"]))
+
+    def test_foreign_public_key(self):
+        server = Stand(self.v["scenario"]["server"])
+        server.s["login"] = dict(server.s["login"], publicKey=b64(Identity(os.urandom(32)).bundle))
+        with self.assertRaises(SecurityError):
+            MonsterBusiness.login(self.v["scenario"]["apiKey"], transport=server)
+
+    def test_https_only(self):
+        from monster_business.http import Transport
+        with self.assertRaises(ValueError):
+            Transport("http://example.org")
+        Transport("http://127.0.0.1:8090")
+
+    def test_api_error(self):
+        e = ApiError(402, "credit_low", {"error": "credit_low"})
+        self.assertEqual((402, "credit_low"), (e.status, e.error))
+
+
+if __name__ == "__main__":
+    unittest.main()

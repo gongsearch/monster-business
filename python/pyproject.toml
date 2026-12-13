@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mycontact-monster-business"
+version = "1.0.0"
+description = "Read the data your customers share with your company on mycontact.monster (end-to-end encrypted)."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["cryptography>=46"]
+keywords = ["mycontact.monster", "contacts", "end-to-end encryption", "post-quantum"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Security :: Cryptography",
+    "Intended Audience :: Developers",
+]
+
+[project.urls]
+Homepage = "https://mycontact.monster"
+
+[project.scripts]
+monster-business = "monster_business.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/monster_business"]

@@ -1,0 +1,427 @@
+package monster.mycontact.business
+
+import monster.mycontact.android.e2e.B64
+import monster.mycontact.android.e2e.Json
+import monster.mycontact.android.e2e.Transport
+import monster.mycontact.android.e2e.Verify
+import monster.mycontact.crypto.AccountKeys
+import monster.mycontact.crypto.Aead
+import monster.mycontact.crypto.Box
+import monster.mycontact.crypto.Identity
+import monster.mycontact.crypto.Kdf
+import monster.mycontact.crypto.Tokens
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.io.File
+import java.security.SecureRandom
+import java.time.Duration
+import java.util.UUID
+
+/**
+ * The test vectors of PROTOCOL.md (vectors/business-v1.json): every step a company client does, and one whole pull
+ * against a stand-in server. The library must pass them; other implementations check themselves against the file.
+ *
+ * Writing them anew (new keys, same contents): MONSTER_WRITE_VECTORS=1 ./gradlew test (in the app repository: :monster-business:test)
+ */
+class BusinessVectorsTest {
+
+    private val file = File("vectors/business-v1.json")
+
+    @Test
+    fun vectors() {
+        assumeTrue(System.getenv("MONSTER_WRITE_VECTORS") == null)
+        check(JSONObject(file.readText()))
+    }
+
+    /** The match keys of attestations (the same as the server's own). */
+    @Test
+    fun matchKeys() {
+        val m = JSONObject(File("vectors/match-keys.json").readText())
+        fun pairs(name: String) = m.getJSONArray(name).let { a -> (0 until a.length()).map { a.getJSONArray(it) } }
+        for (n in pairs("norm")) assertEquals(n.getString(1), Verify.norm(n.getString(0)))
+        for (n in pairs("name")) assertEquals(n.getString(1), Verify.nameKey(n.getJSONArray(0).getString(0), n.getJSONArray(0).getString(1)))
+        for (n in pairs("address")) assertEquals(n.getString(1), n.getJSONArray(0).let { Verify.addressKey(it.getString(0), it.getString(1), it.getString(2)) })
+        for (n in pairs("mail")) assertEquals(n.getString(1), Verify.mailKey(n.getString(0)))
+        for (h in Json.objects(m.getJSONArray("hash"))) assertEquals(h.getString("h"), Verify.hash(h.getString("t"), h.getString("salt"), h.getString("key")))
+    }
+
+    @Test
+    fun writeVectors() {
+        assumeTrue(System.getenv("MONSTER_WRITE_VECTORS") != null)
+        file.parentFile.mkdirs()
+        file.writeText(make().toString(2) + "\n")
+        check(JSONObject(file.readText()))
+    }
+
+    // ------------------------------------------------------------------ making them
+
+    private val random = SecureRandom()
+    private fun bytes(n: Int) = ByteArray(n).also { random.nextBytes(it) }
+    private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+
+    /** "f" ignored by the client, "i" a random id, "t" a time in 2100 so the vectors never get too old (§6.3). */
+    private fun event(sender: String, vararg pairs: Pair<String, Any?>): JSONObject {
+        val e = JSONObject().put("f", sender).put("i", B64.url(bytes(12))).put("t", FAR_FUTURE)
+        for ((k, v) in pairs) e.put(k, v ?: JSONObject.NULL)
+        return e
+    }
+
+    private fun make(): JSONObject {
+        val companyId = UUID.randomUUID().toString()
+        val annaId = UUID.randomUUID().toString()
+        val benId = UUID.randomUUID().toString()
+        val malloryId = UUID.randomUUID().toString()
+        val ak = bytes(32)
+        val company = Identity.fromSeed(bytes(32))
+        val anna = Identity.fromSeed(bytes(32))
+        val ben = Identity.fromSeed(bytes(32))
+        val mallory = Identity.fromSeed(bytes(32))
+        val attestation = Identity.fromSeed(bytes(32))
+
+        // 1. the API key
+        val keyId = B64.url(bytes(9)) // 12 characters
+        val secret = bytes(32)
+        val apiKey = "mcm_" + keyId + "." + B64.url(secret)
+        val auth = Kdf.hmacSha256(secret, "monster-bkey:auth".toByteArray())
+        val wrapKey = Kdf.hmacSha256(secret, "monster-bkey:wrap".toByteArray())
+        val wrap = Aead.seal(wrapKey, ak, "monster-bkey:$keyId".toByteArray())
+        val identityWrap = company.wrap(ak, companyId)
+        val login = JSONObject().put("userid", companyId).put("wrap", B64.enc(wrap)).put("identity", B64.enc(identityWrap))
+            .put("publicKey", B64.enc(company.bundle().encoded()))
+
+        // 2. the company's profile (its name goes into the customers' logs)
+        val profile = JSONObject().put("n", JSONObject().put("c", "Beispiel GmbH"))
+        val profileBlob = Aead.seal(AccountKeys.derive(ak, "profile"), Json.canonical(profile).toByteArray(), Tokens.profileAad(companyId))
+
+        // 3. Anna's card: a mail address the server attested (level 1), a phone, her name
+        val salt = B64.enc(bytes(16))
+        val mail = "anna.muster@example.org"
+        val st = Json.canonical(JSONObject().put("v", 1).put("t", "mail").put("h", Verify.hash("mail", salt, Verify.mailKey(mail)))
+            .put("m", "mail").put("l", 1).put("at", "2026-12-01T09:30:00Z").put("iss", "mycontact.monster"))
+        val sg = attestation.sign("monster-attestation", ByteArray(32), st.toByteArray())
+        val card = JSONObject()
+            .put("n", JSONObject().put("g", "Anna").put("f", "Muster"))
+            .put("m", JSONArray().put(JSONObject().put("id", "m1").put("t", "Work").put("a", mail)
+                .put("vf", JSONArray().put(JSONObject().put("st", st).put("sg", B64.enc(sg)).put("s", salt)))))
+            .put("p", JSONArray().put(JSONObject().put("id", "p1").put("t", "Mobile").put("n", "+49 151 23456789")))
+        val view = JSONObject().put("c", card).put("v", 1)
+        val viewId = UUID.randomUUID().toString()
+        val groupKey = bytes(32)
+        val viewBlob = Aead.seal(groupKey, Json.canonical(view).toByteArray(), Tokens.viewAad(UUID.fromString(viewId), 1))
+        val mA = UUID.randomUUID().toString()
+        val mailboxKey = JSONObject().put("k", B64.enc(groupKey)).put("kv", 1).put("p", viewId)
+        val wrappedKey = Box.sealSigned(anna, company.bundle(), "mailbox:$mA", Json.canonical(mailboxKey).toByteArray())
+
+        // 4. the list as it was: Ben shared earlier, his key pinned; one address book
+        val mB = UUID.randomUUID().toString()
+        val book = UUID.randomUUID().toString()
+        val benDr = JSONObject().put("id", "rq_" + B64.url(bytes(12))).put("ref", "K-1002")
+            .put("f", JSONArray().put(JSONObject().put("t", "name").put("e", "n").put("l", 0).put("s", "ok")))
+        val listBefore = JSONObject()
+            .put("in", JSONArray().put(JSONObject().put("m", mB).put("o", benId).put("c", "2026-11-02T08:00:00Z").put("dr", benDr).put("b", JSONArray().put(book))))
+            .put("out", JSONArray()).put("req", JSONArray()).put("sent", JSONArray()).put("inv", JSONArray())
+            .put("fps", JSONObject().put(benId, B64.url(ben.bundle().fingerprint())))
+            .put("ab", JSONArray().put(JSONObject().put("id", book).put("n", "Personal").put("auto", true)))
+            .put("tg", JSONObject()).put("abv", 1).put("lv", 6).put("ev", JSONObject())
+            .put("x-web", JSONObject().put("kept", "fields a company client does not know stay as they are"))
+        val listBlob = Aead.seal(AccountKeys.derive(ak, "connections"), Json.canonical(listBefore).toByteArray(), Tokens.listAad(companyId))
+
+        // 5. the inbox: a forgery, Anna's answer, the same answer again, Ben leaving
+        val requestId = "rq_" + B64.url(bytes(12))
+        val dr = JSONObject().put("id", requestId).put("ref", "K-1001").put("f", JSONArray()
+            .put(JSONObject().put("t", "name").put("e", "n").put("l", 0).put("s", "ok"))
+            .put(JSONObject().put("t", "mail").put("e", "m1").put("l", 1).put("s", "ok"))
+            .put(JSONObject().put("t", "phone").put("e", JSONObject.NULL).put("l", 0).put("s", "declined")))
+        val shared = event(annaId, "type" to "shared", "m" to mA, "o" to annaId, "c" to "2026-12-13T10:15:00Z", "dr" to dr)
+        val forged = event(annaId, "type" to "shared", "m" to UUID.randomUUID().toString(), "o" to annaId, "c" to "2026-12-13T10:16:00Z")
+        val removed = event(benId, "type" to "removed", "m" to mB)
+        val inboxContext = "inbox:$companyId"
+        fun box(from: Identity, e: JSONObject) = B64.enc(Box.sealSigned(from, company.bundle(), inboxContext, Json.canonical(e).toByteArray()))
+        val sharedBox = box(anna, shared)
+        val inbox = JSONArray()
+            .put(JSONObject().put("id", UUID.randomUUID().toString()).put("data", box(mallory, forged)))
+            .put(JSONObject().put("id", UUID.randomUUID().toString()).put("data", sharedBox))
+            .put(JSONObject().put("id", UUID.randomUUID().toString()).put("data", sharedBox))
+            .put(JSONObject().put("id", UUID.randomUUID().toString()).put("data", box(ben, removed)))
+
+        // 6. the confirmation the company writes into Ben's log (sealed by the client: any box opens)
+        val consentName = JSONObject().put("n", profile.getJSONObject("n"))
+        val consentBox = Box.seal(ben.bundle(), "consent:$benId", Json.canonical(consentName).toByteArray())
+
+        // 7. a webhook call
+        val hookSecret = B64.url(bytes(24))
+        val hookBody = """{"type":"update","at":"2026-12-13T10:15:02Z"}"""
+        val hookSig = hex(Kdf.hmacSha256(hookSecret.toByteArray(), hookBody.toByteArray()))
+
+        val bundles = JSONObject().put(annaId, B64.enc(anna.bundle().encoded())).put(benId, B64.enc(ben.bundle().encoded()))
+            .put(malloryId, B64.enc(mallory.bundle().encoded()))
+        val verifyKey = JSONObject().put("bundle", B64.enc(attestation.bundle().encoded())).put("fp", B64.enc(attestation.bundle().fingerprint()))
+
+        val o = JSONObject()
+        o.put("about", "Test vectors of monster-business/PROTOCOL.md, version 1. All keys are random and belong to nobody. " +
+            "Binary values: base64 (standard, with padding) unless the name ends in Hex or Url (base64url without padding).")
+        o.put("by", "monster-business " + MonsterBusiness.VERSION)
+        o.put("ids", JSONObject().put("company", companyId).put("anna", annaId).put("ben", benId).put("mallory", malloryId))
+        o.put("apiKey", JSONObject().put("key", apiKey).put("id", keyId).put("secretUrl", B64.url(secret))
+            .put("authHex", hex(auth)).put("wrapKeyHex", hex(wrapKey)).put("loginBody", JSONObject().put("key", keyId + "." + B64.enc(auth))))
+        o.put("login", JSONObject().put("response", login).put("wrapAad", "monster-bkey:$keyId").put("accountKeyHex", hex(ak))
+            .put("identityAad", "monster-identity:$companyId").put("identityKeyHex", hex(AccountKeys.derive(ak, "identity")))
+            .put("identitySeedHex", hex(company.seed()))
+            .put("xwingSeedHex", hex(Kdf.hkdf(company.seed(), "monster-xwing-v1")))
+            .put("ed25519SeedHex", hex(Kdf.hkdf(company.seed(), "monster-ed25519-v1")))
+            .put("mldsaSeedHex", hex(Kdf.hkdf(company.seed(), "monster-mldsa65-v1")))
+            .put("fingerprintHex", hex(company.bundle().fingerprint())).put("fingerprintUrl", B64.url(company.bundle().fingerprint())))
+        o.put("derived", JSONObject().put("connectionsHex", hex(AccountKeys.derive(ak, "connections"))).put("profileHex", hex(AccountKeys.derive(ak, "profile"))))
+        o.put("profile", JSONObject().put("data", B64.enc(profileBlob)).put("aad", "monster-profile:$companyId").put("plaintext", Json.canonical(profile)))
+        o.put("list", JSONObject().put("data", B64.enc(listBlob)).put("aad", "monster-list:$companyId").put("plaintext", Json.canonical(listBefore)))
+        o.put("inboxEvent", JSONObject().put("context", inboxContext).put("data", sharedBox).put("senderFingerprintHex", hex(anna.bundle().fingerprint()))
+            .put("signatureFrameHex", hex(frame(inboxContext, company.bundle().fingerprint(), Json.canonical(shared).toByteArray())))
+            .put("plaintext", Json.canonical(shared)))
+        o.put("mailboxKey", JSONObject().put("context", "mailbox:$mA").put("data", B64.enc(wrappedKey))
+            .put("senderFingerprintHex", hex(anna.bundle().fingerprint())).put("plaintext", Json.canonical(mailboxKey)))
+        o.put("view", JSONObject().put("id", viewId).put("keyVersion", 1).put("aadHex", hex(Tokens.viewAad(UUID.fromString(viewId), 1)))
+            .put("data", B64.enc(viewBlob)).put("plaintext", Json.canonical(view)))
+        o.put("attestation", JSONObject().put("key", verifyKey).put("type", "mail").put("value", mail).put("matchKey", Verify.mailKey(mail))
+            .put("st", st).put("sg", B64.enc(sg)).put("s", salt).put("h", Verify.hash("mail", salt, Verify.mailKey(mail)))
+            .put("norm", JSONArray()
+                .put(JSONArray().put("Müllerstr. 5").put(Verify.norm("Müllerstr. 5")))
+                .put(JSONArray().put("Ｓｃｈöne Grüße").put(Verify.norm("Ｓｃｈöne Grüße")))
+                .put(JSONArray().put("José-María").put(Verify.norm("José-María")))))
+        o.put("consentName", JSONObject().put("context", "consent:$benId").put("recipientSeedHex", hex(ben.seed())).put("data", B64.enc(consentBox))
+            .put("plaintext", Json.canonical(consentName)))
+        o.put("webhook", JSONObject().put("secret", hookSecret).put("body", hookBody).put("signature", hookSig))
+        o.put("negative", JSONObject()
+            .put("forgedInboxEvent", JSONObject().put("data", inbox.getJSONObject(0).getString("data")).put("claimedSender", annaId)
+                .put("why", "opens, but is signed by Mallory's key, not by the key of f (Anna): drop it"))
+            .put("wrongContext", JSONObject().put("context", "mailbox:" + UUID.randomUUID()).put("data", B64.enc(wrappedKey))
+                .put("why", "a mailbox key moved to another mailbox: does not open"))
+            .put("wrongKeyVersion", JSONObject().put("aadHex", hex(Tokens.viewAad(UUID.fromString(viewId), 2))).put("data", B64.enc(viewBlob))
+                .put("why", "the view under another key version's AAD: does not open"))
+            .put("webhook", JSONObject().put("body", hookBody.replace("update", "inbox")).put("signature", hookSig)
+                .put("why", "body changed after signing")))
+
+        // the whole pull: a stand-in server holds this state; what the client must end with
+        val annaIn = JSONObject().put("m", mA).put("o", annaId).put("c", "2026-12-13T10:15:00Z").put("dr", dr).put("b", JSONArray().put(book))
+        val customer = JSONObject().put("userId", annaId).put("since", "2026-12-13T10:15:00Z").put("request", requestId).put("ref", "K-1001")
+            .put("fields", JSONArray()
+                .put(JSONObject().put("t", "name").put("e", "n").put("l", 0).put("s", "ok").put("verified", 0))
+                .put(JSONObject().put("t", "mail").put("e", "m1").put("l", 1).put("s", "ok").put("verified", 1))
+                .put(JSONObject().put("t", "phone").put("e", JSONObject.NULL).put("l", 0).put("s", "declined").put("verified", 0)))
+            .put("contact", card)
+        o.put("scenario", JSONObject()
+            .put("apiKey", apiKey)
+            .put("server", JSONObject()
+                .put("login", login)
+                .put("accountData", JSONObject().put("data", B64.enc(profileBlob)).put("photo", JSONObject.NULL).put("version", 1))
+                .put("list", JSONObject().put("data", B64.enc(listBlob)).put("version", 3))
+                .put("inbox", inbox)
+                .put("keys", bundles)
+                .put("mailboxes", JSONObject().put(mA, JSONObject().put("mailbox", mA).put("wrappedKey", B64.enc(wrappedKey))
+                    .put("keyVersion", 1).put("viewVersion", 1).put("updated", "2026-12-13T10:15:01Z")))
+                .put("views", JSONObject().put(viewId, JSONObject().put("data", B64.enc(viewBlob)).put("keyVersion", 1).put("version", 1)))
+                .put("verifyKey", verifyKey))
+            .put("expect", JSONObject()
+                .put("pull", JSONObject().put("customers", JSONArray().put(customer))
+                    .put("removed", JSONArray().put(JSONObject().put("userId", benId).put("ref", "K-1002"))))
+                .put("consent", JSONArray().put(JSONObject().put("user", benId).put("counterpart", companyId).put("action", "notice_seen")
+                    .put("name", consentName)))
+                .put("inboxApplied", JSONArray(Json.objects(inbox).map { it.getString("id") }))
+                .put("list", JSONObject().put("in", JSONArray().put(annaIn)).put("nts", JSONArray())
+                    .put("fps", JSONObject().put(benId, B64.url(ben.bundle().fingerprint())).put(annaId, B64.url(anna.bundle().fingerprint())))
+                    .put("ev", JSONArray().put(shared.getString("i")).put(removed.getString("i")))
+                    .put("x-web", listBefore.getJSONObject("x-web")))))
+        return o
+    }
+
+    private fun frame(context: String, recipientFp: ByteArray, message: ByteArray): ByteArray {
+        val ctx = context.toByteArray(Charsets.US_ASCII)
+        return "monster-sig-v1".toByteArray() + byteArrayOf((ctx.size shr 8).toByte(), ctx.size.toByte()) + ctx + recipientFp + message
+    }
+
+    // ------------------------------------------------------------------ checking them
+
+    private fun unhex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+    private fun json(b: ByteArray) = JSONObject(String(b, Charsets.UTF_8))
+
+    private fun check(v: JSONObject) {
+        val ids = v.getJSONObject("ids")
+        val companyId = ids.getString("company")
+
+        // API key and login
+        val k = v.getJSONObject("apiKey")
+        val secret = B64.fromUrl(k.getString("secretUrl"))
+        assertEquals("mcm_" + k.getString("id") + "." + k.getString("secretUrl"), k.getString("key"))
+        assertEquals(k.getString("authHex"), hex(Kdf.hmacSha256(secret, "monster-bkey:auth".toByteArray())))
+        assertEquals(k.getString("wrapKeyHex"), hex(Kdf.hmacSha256(secret, "monster-bkey:wrap".toByteArray())))
+        assertEquals(k.getString("id") + "." + B64.enc(unhex(k.getString("authHex"))), k.getJSONObject("loginBody").getString("key"))
+        val l = v.getJSONObject("login")
+        val r = l.getJSONObject("response")
+        val ak = Aead.open(unhex(k.getString("wrapKeyHex")), B64.dec(r.getString("wrap")), l.getString("wrapAad").toByteArray())
+        assertEquals(l.getString("accountKeyHex"), hex(ak))
+        assertEquals(l.getString("identityKeyHex"), hex(AccountKeys.derive(ak, "identity")))
+        val identity = Identity.unwrap(B64.dec(r.getString("identity")), ak, companyId)
+        assertEquals(l.getString("identitySeedHex"), hex(identity.seed()))
+        assertEquals(l.getString("xwingSeedHex"), hex(Kdf.hkdf(identity.seed(), "monster-xwing-v1")))
+        assertEquals(l.getString("ed25519SeedHex"), hex(Kdf.hkdf(identity.seed(), "monster-ed25519-v1")))
+        assertEquals(l.getString("mldsaSeedHex"), hex(Kdf.hkdf(identity.seed(), "monster-mldsa65-v1")))
+        assertEquals(r.getString("publicKey"), B64.enc(identity.bundle().encoded()))
+        assertEquals(l.getString("fingerprintHex"), hex(identity.bundle().fingerprint()))
+        assertEquals(l.getString("fingerprintUrl"), B64.url(identity.bundle().fingerprint()))
+        val d = v.getJSONObject("derived")
+        assertEquals(d.getString("connectionsHex"), hex(AccountKeys.derive(ak, "connections")))
+        assertEquals(d.getString("profileHex"), hex(AccountKeys.derive(ak, "profile")))
+
+        // the blobs
+        val p = v.getJSONObject("profile")
+        assertEquals(p.getString("plaintext"), String(Aead.open(AccountKeys.derive(ak, "profile"), B64.dec(p.getString("data")), p.getString("aad").toByteArray())))
+        val li = v.getJSONObject("list")
+        assertEquals(li.getString("plaintext"), String(Aead.open(AccountKeys.derive(ak, "connections"), B64.dec(li.getString("data")), li.getString("aad").toByteArray())))
+        val keys = v.getJSONObject("scenario").getJSONObject("server").getJSONObject("keys")
+        val annaBundle = Identity.PublicBundle(B64.dec(keys.getString(ids.getString("anna"))))
+        val ie = v.getJSONObject("inboxEvent")
+        val opened = Box.open(identity, ie.getString("context"), B64.dec(ie.getString("data")))
+        assertEquals(ie.getString("senderFingerprintHex"), hex(opened.senderFingerprint()))
+        assertEquals(ie.getString("plaintext"), String(opened.verifiedBy(annaBundle, ie.getString("context"), identity.bundle().fingerprint())))
+        assertArrayEquals(unhex(ie.getString("signatureFrameHex")), frame(ie.getString("context"), identity.bundle().fingerprint(), opened.plaintext()))
+        val mk = v.getJSONObject("mailboxKey")
+        val key = Box.open(identity, mk.getString("context"), B64.dec(mk.getString("data")))
+        assertEquals(mk.getString("plaintext"), String(key.verifiedBy(annaBundle, mk.getString("context"), identity.bundle().fingerprint())))
+        val vw = v.getJSONObject("view")
+        val groupKey = B64.dec(json(key.plaintext()).getString("k"))
+        assertEquals(vw.getString("aadHex"), hex(Tokens.viewAad(UUID.fromString(vw.getString("id")), vw.getInt("keyVersion"))))
+        assertEquals(vw.getString("plaintext"), String(Aead.open(groupKey, B64.dec(vw.getString("data")), unhex(vw.getString("aadHex")))))
+        val a = v.getJSONObject("attestation")
+        val attKey = Identity.PublicBundle(B64.dec(a.getJSONObject("key").getString("bundle")))
+        assertEquals(a.getJSONObject("key").getString("fp"), B64.enc(attKey.fingerprint()))
+        assertEquals(a.getString("matchKey"), Verify.mailKey(a.getString("value")))
+        assertEquals(a.getString("h"), Verify.hash(a.getString("type"), a.getString("s"), a.getString("matchKey")))
+        assertEquals(a.getString("h"), JSONObject(a.getString("st")).getString("h"))
+        assertTrue(attKey.verify("monster-attestation", ByteArray(32), a.getString("st").toByteArray(), B64.dec(a.getString("sg"))))
+        val norms = a.getJSONArray("norm")
+        for (n in (0 until norms.length()).map { norms.getJSONArray(it) }) assertEquals(n.getString(1), Verify.norm(n.getString(0)))
+        val cn = v.getJSONObject("consentName")
+        val benSelf = Identity.fromSeed(unhex(cn.getString("recipientSeedHex")))
+        val consent = Box.open(benSelf, cn.getString("context"), B64.dec(cn.getString("data")))
+        assertFalse(consent.signed())
+        assertEquals(cn.getString("plaintext"), String(consent.plaintext()))
+        val w = v.getJSONObject("webhook")
+        assertEquals(w.getString("signature"), hex(Kdf.hmacSha256(w.getString("secret").toByteArray(), w.getString("body").toByteArray())))
+        assertTrue(Webhooks.verify(w.getString("secret"), w.getString("body").toByteArray(), w.getString("signature"), Duration.ofDays(365L * 100)))
+
+        // what must fail
+        val n = v.getJSONObject("negative")
+        val forged = Box.open(identity, ie.getString("context"), B64.dec(n.getJSONObject("forgedInboxEvent").getString("data")))
+        assertFalse(runCatching { forged.verifiedBy(annaBundle, ie.getString("context"), identity.bundle().fingerprint()) }.isSuccess)
+        assertFalse(runCatching { Box.open(identity, n.getJSONObject("wrongContext").getString("context"), B64.dec(n.getJSONObject("wrongContext").getString("data"))) }.isSuccess)
+        val wk = n.getJSONObject("wrongKeyVersion")
+        assertFalse(runCatching { Aead.open(groupKey, B64.dec(wk.getString("data")), unhex(wk.getString("aadHex"))) }.isSuccess)
+        val nw = n.getJSONObject("webhook")
+        assertFalse(Webhooks.verify(w.getString("secret"), nw.getString("body").toByteArray(), nw.getString("signature"), Duration.ofDays(365L * 100)))
+
+        checkScenario(v.getJSONObject("scenario"), ids)
+    }
+
+    /** One pull of the library against a stand-in server with the scenario's state. */
+    private fun checkScenario(s: JSONObject, ids: JSONObject) {
+        val server = Stand(s.getJSONObject("server"))
+        val pull = MonsterBusiness.login(s.getString("apiKey"), server) { server.get(it) }.use { it.pull() }.toJson()
+        val e = s.getJSONObject("expect")
+        val want = e.getJSONObject("pull")
+        assertEquals(Json.canonical(want.getJSONArray("customers")), Json.canonical(pull.getJSONArray("customers")))
+        val removed = Json.objects(pull.getJSONArray("removed")).map { JSONObject().put("userId", it.get("userId")).put("ref", it.get("ref")) }
+        assertEquals(Json.canonical(want.getJSONArray("removed")), Json.canonical(JSONArray(removed)))
+
+        // the consent entry, its name box opened with the customer's key (given by the vectors only)
+        val consent = Json.objects(e.getJSONArray("consent"))
+        assertEquals(consent.size, server.consents.size)
+        for ((wanted, got) in consent.zip(server.consents)) {
+            for (f in listOf("user", "counterpart", "action")) assertEquals(wanted.getString(f), got.getString(f))
+        }
+        assertEquals(Json.strings(e.getJSONArray("inboxApplied")).sorted(), server.applied.sorted())
+        assertTrue(server.inbox.isEmpty())
+
+        // the list written back: the parts a company client keeps, and what it must not touch
+        val ak = server.accountKey(s.getString("apiKey"))
+        val list = JSONObject(String(Aead.open(AccountKeys.derive(ak, "connections"), B64.dec(server.listData), Tokens.listAad(ids.getString("company")))))
+        val wl = e.getJSONObject("list")
+        assertEquals(Json.canonical(wl.getJSONArray("in")), Json.canonical(list.getJSONArray("in")))
+        assertEquals(Json.canonical(wl.getJSONArray("nts")), Json.canonical(list.optJSONArray("nts") ?: JSONArray()))
+        assertEquals(Json.canonical(wl.getJSONObject("fps")), Json.canonical(list.getJSONObject("fps")))
+        assertEquals(Json.strings(wl.getJSONArray("ev")).sorted(), list.getJSONObject("ev").keys().asSequence().toList().sorted())
+        assertEquals(Json.canonical(wl.getJSONObject("x-web")), Json.canonical(list.getJSONObject("x-web")))
+        assertTrue(list.getLong("lv") > 6)
+    }
+
+    /** The stand-in server of PROTOCOL.md §9: the routes a company client calls, with compare-and-set on the list. */
+    private class Stand(state: JSONObject) : Transport {
+        private val login = state.getJSONObject("login")
+        private val accountData = state.getJSONObject("accountData")
+        var listData: String = state.getJSONObject("list").getString("data")
+        private var listVersion = state.getJSONObject("list").getLong("version")
+        val inbox = Json.objects(state.getJSONArray("inbox")).toMutableList()
+        private val keys = state.getJSONObject("keys")
+        private val mailboxes = state.getJSONObject("mailboxes")
+        private val views = state.getJSONObject("views")
+        private val verifyKey = state.getJSONObject("verifyKey")
+        val consents = mutableListOf<JSONObject>()
+        val applied = mutableListOf<String>()
+
+        fun accountKey(apiKey: String): ByteArray {
+            val secret = B64.fromUrl(apiKey.substringAfter('.'))
+            val id = apiKey.removePrefix("mcm_").substringBefore('.')
+            return Aead.open(Kdf.hmacSha256(secret, "monster-bkey:wrap".toByteArray()), B64.dec(login.getString("wrap")), "monster-bkey:$id".toByteArray())
+        }
+
+        fun get(path: String): ByteArray {
+            assertEquals("/api/verify/key", path)
+            return verifyKey.toString().toByteArray()
+        }
+
+        override fun post(path: String, body: JSONObject): JSONObject = when (path) {
+            "/api/b/v1/login" -> login
+            "/api/logout" -> JSONObject()
+            "/api/v2/account/data" -> accountData
+            "/api/v2/list/get" -> JSONObject().put("data", listData).put("version", listVersion).put("inbox", JSONArray(inbox))
+            "/api/v2/list/put" -> if (body.getLong("version") != listVersion) {
+                JSONObject().put("rc", 5).put("version", listVersion)
+            } else {
+                listData = body.getString("data")
+                listVersion++
+                val done = Json.strings(body.optJSONArray("applied")).toSet()
+                inbox.removeAll { it.getString("id") in done }
+                applied.addAll(done)
+                JSONObject().put("rc", 0).put("version", listVersion)
+            }
+            "/api/v2/keys" -> {
+                val found = JSONObject()
+                for (id in Json.strings(body.getJSONArray("ids"))) keys.optString(id).takeIf { it.isNotEmpty() }?.let { found.put(id, it) }
+                JSONObject().put("keys", found).put("rot", JSONObject()).put("gone", JSONArray())
+            }
+            "/api/v2/sync" -> {
+                val wanted = Json.objects(body.getJSONArray("mailboxes")).map { it.getString("m") }
+                JSONObject().put("upserts", JSONArray(wanted.mapNotNull { mailboxes.optJSONObject(it) })).put("deletes", JSONArray())
+                    .put("retry", JSONArray()).put("cursor", "c1").put("full", true)
+            }
+            "/api/v2/views/read" -> {
+                val out = JSONObject()
+                for (id in Json.strings(body.getJSONArray("ids"))) views.optJSONObject(id)?.let { out.put(id, it) }
+                JSONObject().put("views", out)
+            }
+            "/api/v2/consent/add" -> {
+                consents.add(body)
+                JSONObject()
+            }
+            else -> throw AssertionError("not a route of a company client: $path")
+        }
+    }
+
+    private companion object {
+        const val FAR_FUTURE = 4102444800000L // 2100-01-01
+    }
+}

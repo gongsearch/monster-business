@@ -1,0 +1,273 @@
+"""The formats of PROTOCOL.md §2, §3 and §6: AES-GCM, HKDF, identities, hybrid signatures, boxes, attestations."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import unicodedata
+import uuid
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA65PublicKey
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+BUNDLE = 1 + 1216 + 32 + 1952
+SIGNATURE = 64 + 3309
+XWING_CIPHERTEXT = 1120
+_XWING_LABEL = b"\\.//^\\"
+
+
+class SecurityError(Exception):
+    """Data that does not check out: a wrong key, a bad signature, a list older than one seen before."""
+
+
+# ---------------------------------------------------------------------- encodings (§2.1)
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def unb64(text: str) -> bytes:
+    return base64.b64decode(text, validate=True)
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def unb64url(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def to_json(value) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def from_json(data: bytes):
+    return json.loads(data.decode("utf-8"))
+
+
+# ---------------------------------------------------------------------- primitives (§2.2)
+
+def hmac_sha256(key: bytes, data: bytes) -> bytes:
+    return hmac.new(key, data, hashlib.sha256).digest()
+
+
+def hkdf(key: bytes, info: str) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info.encode("ascii")).derive(key)
+
+
+def derive(account_key: bytes, purpose: str) -> bytes:
+    return hmac_sha256(account_key, ("monster-account:" + purpose).encode("utf-8"))
+
+
+def aead_seal(key: bytes, plaintext: bytes, aad: bytes | None) -> bytes:
+    nonce = os.urandom(12)
+    return nonce + AESGCM(key).encrypt(nonce, plaintext, aad)
+
+
+def aead_open(key: bytes, sealed: bytes, aad: bytes | None) -> bytes:
+    """Raises cryptography.exceptions.InvalidTag if the blob was changed or key/AAD do not fit."""
+    if len(sealed) < 12 + 16:
+        raise SecurityError("ciphertext too short")
+    return AESGCM(key).decrypt(sealed[:12], sealed[12:], aad)
+
+
+def view_aad(view_id: str, key_version: int) -> bytes:
+    return uuid.UUID(view_id).bytes + key_version.to_bytes(4, "big")
+
+
+# ---------------------------------------------------------------------- identities, signatures, boxes (§3)
+
+def fingerprint(bundle: bytes) -> bytes:
+    return hashlib.sha256(bundle).digest()
+
+
+def _parts(bundle: bytes):
+    if len(bundle) != BUNDLE or bundle[0] != 1:
+        raise SecurityError("not a public bundle")
+    return bundle[1:1217], bundle[1217:1249], bundle[1249:BUNDLE]
+
+
+def _frame(context: str, recipient_fp: bytes, message: bytes) -> bytes:
+    ctx = context.encode("ascii")
+    if len(ctx) > 0xFFFF or len(recipient_fp) != 32:
+        raise ValueError("bad signature frame")
+    return b"monster-sig-v1" + len(ctx).to_bytes(2, "big") + ctx + recipient_fp + message
+
+
+def verify(bundle: bytes, context: str, recipient_fp: bytes, message: bytes, signature: bytes) -> bool:
+    """True only if both the Ed25519 and the ML-DSA-65 signature hold (§3.3)."""
+    if signature is None or len(signature) != SIGNATURE:
+        return False
+    _, ed, ml = _parts(bundle)
+    framed = _frame(context, recipient_fp, message)
+    try:
+        Ed25519PublicKey.from_public_bytes(ed).verify(signature[:64], framed)
+        MLDSA65PublicKey.from_public_bytes(ml).verify(signature[64:], framed)
+        return True
+    except InvalidSignature:
+        return False
+
+
+class Identity:
+    """An account's keys, derived from its 32-byte identity seed (§3.1)."""
+
+    def __init__(self, seed: bytes):
+        if len(seed) != 32:
+            raise ValueError("identity seed must be 32 bytes")
+        self.seed = bytes(seed)
+        expanded = hashlib.shake_256(hkdf(seed, "monster-xwing-v1")).digest(96)
+        self._mlkem = MLKEM768PrivateKey.from_seed_bytes(expanded[:64])
+        self._x25519 = X25519PrivateKey.from_private_bytes(expanded[64:])
+        self._x25519_public = self._x25519.public_key().public_bytes_raw()
+        ed = Ed25519PrivateKey.from_private_bytes(hkdf(seed, "monster-ed25519-v1"))
+        ml = MLDSA65PrivateKey.from_seed_bytes(hkdf(seed, "monster-mldsa65-v1"))
+        self.bundle = (b"\x01" + self._mlkem.public_key().public_bytes_raw() + self._x25519_public
+                       + ed.public_key().public_bytes_raw() + ml.public_key().public_bytes_raw())
+        self.fingerprint = fingerprint(self.bundle)
+
+    def _decapsulate(self, ct: bytes) -> bytes:
+        ct_m, ct_x = ct[:1088], ct[1088:XWING_CIPHERTEXT]
+        ss_m = self._mlkem.decapsulate(ct_m)
+        ss_x = self._x25519.exchange(X25519PublicKey.from_public_bytes(ct_x))
+        return hashlib.sha3_256(ss_m + ss_x + ct_x + self._x25519_public + _XWING_LABEL).digest()
+
+    def open_box(self, context: str, box: bytes) -> "Opened":
+        """Opens a box made for this identity (§3.4); raises if it does not open."""
+        if len(box) < 1 + XWING_CIPHERTEXT + 29 or box[0] != 1:
+            raise SecurityError("not a box")
+        secret = self._decapsulate(box[1:1 + XWING_CIPHERTEXT])
+        label = ("monster-box-v1:" + context).encode("ascii")
+        inner = aead_open(hkdf(secret, "monster-box-v1:" + context), box[1 + XWING_CIPHERTEXT:], label)
+        if inner[0] == 0:
+            return Opened(inner[1:], None, None, self.fingerprint)
+        if inner[0] != 1 or len(inner) < 1 + 32 + SIGNATURE:
+            raise SecurityError("damaged box")
+        return Opened(inner[1 + 32 + SIGNATURE:], inner[1:33], inner[33:33 + SIGNATURE], self.fingerprint)
+
+
+class Opened:
+    """What a box held; recipient_fp is the fingerprint of the identity that opened it."""
+
+    def __init__(self, plaintext: bytes, sender_fp: bytes | None, signature: bytes | None, recipient_fp: bytes):
+        self.plaintext, self.sender_fp, self.signature, self.recipient_fp = plaintext, sender_fp, signature, recipient_fp
+
+    @property
+    def signed(self) -> bool:
+        return self.sender_fp is not None
+
+    def verified_by(self, sender_bundle: bytes, context: str) -> bytes:
+        """The plaintext, if the box is signed by this bundle; else SecurityError."""
+        if not self.signed:
+            raise SecurityError("box is not signed")
+        if not hmac.compare_digest(self.sender_fp, fingerprint(sender_bundle)):
+            raise SecurityError("box is from someone else")
+        if not verify(sender_bundle, context, self.recipient_fp, self.plaintext, self.signature):
+            raise SecurityError("bad signature")
+        return self.plaintext
+
+
+def seal_box(recipient_bundle: bytes, context: str, plaintext: bytes) -> bytes:
+    """An unsigned box to the bundle's X-Wing key (§3.4; the consent name, §7)."""
+    xwing, _, _ = _parts(recipient_bundle)
+    pk_m, pk_x = xwing[:1184], xwing[1184:]
+    ss_m, ct_m = MLKEM768PublicKey.from_public_bytes(pk_m).encapsulate()
+    ephemeral = X25519PrivateKey.generate()
+    ct_x = ephemeral.public_key().public_bytes_raw()
+    ss_x = ephemeral.exchange(X25519PublicKey.from_public_bytes(pk_x))
+    secret = hashlib.sha3_256(ss_m + ss_x + ct_x + pk_x + _XWING_LABEL).digest()
+    label = ("monster-box-v1:" + context).encode("ascii")
+    return b"\x01" + ct_m + ct_x + aead_seal(hkdf(secret, "monster-box-v1:" + context), b"\x00" + plaintext, label)
+
+
+def verify_rotation(old_bundle: bytes, next_bundle: bytes, statement: bytes) -> bool:
+    """True if the old identity vouched for the next one (§5.4)."""
+    return verify(old_bundle, "rotate", fingerprint(old_bundle), next_bundle, statement)
+
+
+# ---------------------------------------------------------------------- attestations (§6)
+
+_MAX_VF = 5
+
+
+def norm(x: str | None) -> str:
+    """N(x): the form two spellings of the same value share."""
+    if x is None:
+        return ""
+    s = unicodedata.normalize("NFKC", x).lower()
+    s = s.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
+    s = "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.category(c).startswith("M"))
+    s = re.sub(r"str\.?(?![^\W\d_])", "strasse", s)
+    return "".join(c for c in s if c.isalpha() or c.isnumeric())
+
+
+def mail_key(a: str | None) -> str:
+    return (a or "").strip().lower()
+
+
+def name_key(g: str | None, f: str | None) -> str:
+    return norm(((g or "").strip().split() or [""])[0]) + "|" + norm(f)
+
+
+def address_key(s: str | None, pc: str | None, c: str | None) -> str:
+    return norm(s) + "|" + norm(pc) + "|" + norm(c)
+
+
+def match_key(t: str, value) -> str | None:
+    if not isinstance(value, dict):
+        return None
+
+    def v(k):
+        x = value.get(k)
+        return x if isinstance(x, str) and x != "" else None
+    if t == "mail":
+        return mail_key(v("a")) if v("a") else None
+    if t == "name":
+        return name_key(v("g"), v("f")) if v("g") and v("f") else None
+    if t == "birthday":
+        return v("d") if v("d") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", v("d")) else None
+    if t == "address":
+        return address_key(v("s"), v("pc"), v("c")) if v("s") and v("c") else None
+    if t == "company":
+        return norm(v("c")) if v("c") else None
+    return None
+
+
+def vf_hash(t: str, salt: str, key: str) -> str:
+    return b64(hashlib.sha256(("monster-vf-v1\n" + t + "\n" + salt + "\n" + key).encode("utf-8")).digest())
+
+
+def attestation_level(t: str, value, key_bundle: bytes) -> int:
+    """The highest level of the value's valid attestations of type t (0: none, and always 0 for phones)."""
+    if t == "phone" or not isinstance(value, dict):
+        return 0
+    key = match_key(t, value)
+    vf = value.get("vf")
+    if key is None or not isinstance(vf, list):
+        return 0
+    best = 0
+    for a in vf[:_MAX_VF]:
+        if not isinstance(a, dict) or not all(isinstance(a.get(k), str) for k in ("st", "sg", "s")):
+            continue
+        try:
+            st = json.loads(a["st"])
+            if not isinstance(st, dict) or st.get("v") != 1 or st.get("t") != t or not isinstance(st.get("h"), str):
+                continue
+            if vf_hash(t, a["s"], key) != st["h"]:
+                continue
+            if verify(key_bundle, "monster-attestation", bytes(32), a["st"].encode("utf-8"), unb64(a["sg"])):
+                level = st.get("l", 0)
+                if isinstance(level, int):
+                    best = max(best, level)
+        except (ValueError, TypeError):
+            continue
+    return best

@@ -1,0 +1,102 @@
+// monster-business, standalone (the public repository): the library and command line for a company's own systems at
+// mycontact.monster. Plain JVM, Java 17+. Published to Maven Central as monster.mycontact:monster-business.
+//
+//   ./gradlew build              tests (incl. the test vectors) and the jars
+//   ./gradlew cliJar             build/libs/monster-business-<v>-all.jar: the command line with everything in it
+//   sh publish-central.sh        signs and uploads a release to the Central Portal (maintainers)
+plugins {
+    id 'java-library'
+    id 'org.jetbrains.kotlin.jvm' version '2.5.0'
+    id 'maven-publish'
+    id 'signing'
+}
+
+group = 'monster.mycontact'
+version = '1.0.0'
+
+repositories { mavenCentral() }
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+    withSourcesJar()
+    withJavadocJar()
+}
+kotlin {
+    jvmToolchain(21)
+    compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 }
+}
+
+dependencies {
+    api 'org.json:json:20260814'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.87'
+    implementation 'com.googlecode.libphonenumber:libphonenumber:9.0.45'
+    implementation(platform("org.jetbrains.kotlin:kotlin-bom:2.5.0"))
+    testImplementation 'junit:junit:4.13.2'
+}
+
+jar {
+    manifest { attributes 'Main-Class': 'monster.mycontact.business.Main', 'Implementation-Version': project.version }
+    from('LICENSE') { into 'META-INF'; rename { 'LICENSE-monster-business' } }
+}
+
+// the command line as one jar with all it needs
+tasks.register('cliJar', Jar) {
+    archiveClassifier = 'all'
+    manifest { attributes 'Main-Class': 'monster.mycontact.business.Main', 'Implementation-Version': project.version }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from sourceSets.main.output
+    from('LICENSE') { into 'META-INF'; rename { 'LICENSE-monster-business' } }
+    from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
+    exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA', 'META-INF/*.EC', 'META-INF/versions/*/module-info.class', 'module-info.class'
+}
+assemble.dependsOn cliJar
+
+javadoc { options.addStringOption('Xdoclint:none', '-quiet') }
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            from components.java
+            artifact cliJar
+            pom {
+                name = 'monster-business'
+                description = 'Read the data your customers share with your company on mycontact.monster (end-to-end encrypted, post-quantum).'
+                url = 'https://github.com/gongsearch/monster-business'
+                licenses {
+                    license {
+                        name = 'MIT License'
+                        url = 'https://opensource.org/license/mit'
+                    }
+                }
+                developers {
+                    developer {
+                        id = 'mycontact.monster'
+                        name = 'Sven Andersen'
+                        url = 'https://mycontact.monster'
+                    }
+                }
+                scm {
+                    url = 'https://github.com/gongsearch/monster-business'
+                    connection = 'scm:git:https://github.com/gongsearch/monster-business.git'
+                    developerConnection = 'scm:git:ssh://git@github.com/gongsearch/monster-business.git'
+                }
+            }
+        }
+    }
+    repositories {
+        // the bundle publish-central.sh uploads
+        maven {
+            name = 'staging'
+            url = layout.buildDirectory.dir('staging')
+        }
+    }
+}
+
+// signed only for a release (-Psign): gpg with the maintainer's key
+if (project.hasProperty('sign')) {
+    signing {
+        useGpgCmd()
+        sign publishing.publications.maven
+    }
+}
