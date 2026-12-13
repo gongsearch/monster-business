@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 
 from .crypto import (Identity, SecurityError, aead_open, attestation_level, b64, derive, fingerprint, from_json, hmac_sha256,
@@ -15,6 +17,24 @@ from .marks import MemoryMarks
 log = logging.getLogger("monster_business")
 
 SERVER = "https://mycontact.monster"
+# the attestation key (base64 of SHA-256 of its bundle), pinned (§6): production, and the development server's
+ATTESTATION_KEY = "pV6+dYqHCycn1iQMg/Rpuh7qI99mH0+RZtk2x3jijro="
+DEVELOPMENT_ATTESTATION_KEY = "HGaJ4ZKDmdCCJr7dO6tE6cGF0jP6bjnmSTY+eFoUsOg="
+
+
+def attestation_keys_for(server: str) -> list:
+    """The accepted attestation keys for server: $MONSTER_ATTESTATION_FP (comma-separated, for a key rotation) if set,
+    else production's, plus the development key for a server on this machine."""
+    env = os.environ.get("MONSTER_ATTESTATION_FP", "").strip()
+    if env:
+        return [x.strip() for x in env.split(",") if x.strip()]
+    try:
+        host = urllib.parse.urlsplit(server.strip()).hostname
+    except ValueError:
+        host = None
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return [ATTESTATION_KEY, DEVELOPMENT_ATTESTATION_KEY]
+    return [ATTESTATION_KEY]
 _KEY = re.compile(r"mcm_([A-Za-z0-9_-]{8,24})\.([A-Za-z0-9_-]{43})")
 
 
@@ -70,10 +90,13 @@ class Customer:
 
 @dataclass
 class Removal:
-    """A customer who stopped sharing: delete their data unless the law requires keeping them."""
+    """A customer who stopped sharing: delete their data unless the law requires keeping them.
+
+    mailbox identifies the notice for MonsterBusiness.confirm_removed (not part of the JSON)."""
     user_id: str
     ref: str | None
     at: str | None
+    mailbox: str | None = None
 
     def to_json(self) -> dict:
         return {"userId": self.user_id, "ref": self.ref, "at": self.at}
@@ -81,7 +104,7 @@ class Removal:
 
 @dataclass
 class Pull:
-    """All customers now, and those who stopped sharing since the last pull (each reported once)."""
+    """All customers now, and those who stopped sharing and are not confirmed yet."""
     at: str
     customers: list
     removed: list
@@ -97,20 +120,23 @@ class MonsterBusiness:
             pull = monster.pull()
     """
 
-    def __init__(self, transport, user_id: str, account_key: bytes, identity: Identity, marks=None):
+    def __init__(self, transport, user_id: str, account_key: bytes, identity: Identity, marks=None, attestation_keys=None):
         self.t = transport
         self.user_id = user_id
         self._ak = account_key
         self._me = identity
         self.lists = Lists(transport, user_id, account_key, identity, marks if marks is not None else MemoryMarks())
         self._attestation_key = None
+        self._attestation_keys = list(attestation_keys) if attestation_keys is not None else [ATTESTATION_KEY]
 
     # ------------------------------------------------------------------ login (§4)
 
     @classmethod
-    def login(cls, api_key: str, server: str = SERVER, marks=None, transport=None) -> "MonsterBusiness":
+    def login(cls, api_key: str, server: str = SERVER, marks=None, transport=None, attestation_keys=None) -> "MonsterBusiness":
         """Logs in with an API key (mcm_…). marks: where the list's rollback mark is kept (FileMarks for a command that
-        runs now and then; the default keeps it in memory)."""
+        runs now and then; the default keeps it in memory). attestation_keys: the accepted fingerprints of the
+        attestation key (base64 of SHA-256 of its bundle); default $MONSTER_ATTESTATION_FP or the built-in production
+        key (and the development key for a server on this machine)."""
         m = _KEY.fullmatch(api_key.strip())
         if m is None:
             raise ValueError("This is not an API key of mycontact.monster.")
@@ -127,12 +153,13 @@ class MonsterBusiness:
         identity = Identity(aead_open(derive(account_key, "identity"), wrapped[1:], ("monster-identity:" + user_id).encode("ascii")))
         if b64(identity.bundle) != r["publicKey"]:
             raise SecurityError("identity_mismatch: the server's public key is not this account's")
-        return cls(t, user_id, account_key, identity, marks)
+        keys = attestation_keys if attestation_keys is not None else attestation_keys_for(server)
+        return cls(t, user_id, account_key, identity, marks, keys)
 
     def close(self) -> None:
         """Ends the session on the server."""
         try:
-            self.t.post("/api/logout", {})
+            self.t.post("/api/account/logout", {})
         except Exception:  # noqa: BLE001 - gone already
             pass
 
@@ -144,10 +171,23 @@ class MonsterBusiness:
 
     # ------------------------------------------------------------------ the pull (§8)
 
-    def pull(self) -> Pull:
-        removed = self._confirm_notices()
+    def pull(self, confirm: bool = True) -> Pull:
+        """All customers now, and the customers who stopped sharing (removal notices not confirmed yet).
+
+        With confirm (the default) the removals are confirmed into the customers' logs at the end, after the customers
+        were read: an error before that leaves them for the next pull. A notice that cannot be confirmed now is still
+        returned and comes again with the next pull. To be sure no removal is lost even if your program stops right
+        after this call, pull with confirm=False, store the removals, then call confirm_removed(pull.removed).
+        """
         lst = self.lists.load()
-        return Pull(now_iso(), self._customers(lst), removed)
+        removed = self._notices(lst)
+        result = Pull(now_iso(), self._customers(lst), removed)
+        if confirm and removed:
+            try:
+                self.confirm_removed(removed)
+            except Exception as e:  # noqa: BLE001 - not confirmed: they come again with the next pull
+                log.warning("Removal notices could not be confirmed: %s", e)
+        return result
 
     def usage(self) -> dict:
         """The metering counters of this and earlier months ({months: [{month, update, customer}], plan})."""
@@ -161,38 +201,65 @@ class MonsterBusiness:
         n = profile.get("n") if isinstance(profile, dict) else None
         return n if isinstance(n, dict) else {}
 
-    def _confirm_notices(self) -> list:
-        """Removal notices, each confirmed into the customer's sharing log (§7)."""
+    @staticmethod
+    def _notices(lst: dict) -> list:
+        """The removal notices of the list (nts, §7), not confirmed yet."""
+        return [Removal(n["o"], n.get("ref") if isinstance(n.get("ref"), str) else None,
+                        n.get("c") if isinstance(n.get("c"), str) else None, None if n.get("m") is None else str(n.get("m")))
+                for n in entries(lst, "nts") if isinstance(n.get("o"), str)]
+
+    def confirm_removed(self, removed) -> list:
+        """Confirms removals of an earlier pull(confirm=False) into the customers' sharing logs (notice_seen, §7) and
+        drops their notices. Returns those confirmed; the others come again with the next pull."""
+        wanted = {r.mailbox for r in removed if r.mailbox is not None}
+        if not wanted:
+            return []
         lst = self.lists.load()
-        notices = entries(lst, "nts")
+        notices = [n for n in entries(lst, "nts") if n.get("m") is not None and str(n.get("m")) in wanted and isinstance(n.get("o"), str)]
         if not notices:
             return []
         name = self._my_name()
         done = []
         for n in notices:
             try:
-                to = self.lists.key_of(lst, str(n["o"]))
-                box = seal_box(to, "consent:" + str(n["o"]), to_json({"n": name}))
+                to = self.lists.key_of(lst, n["o"])
+                box = seal_box(to, "consent:" + n["o"], to_json({"n": name}))
                 self.t.post("/api/v2/consent/add", {"user": n["o"], "counterpart": self.user_id, "action": "notice_seen", "name": b64(box)})
                 done.append(n)
-            except (ApiError, SecurityError, KeyError) as e:
+            except Exception as e:  # noqa: BLE001 - stays for the next pull
                 log.warning("A removal notice could not be confirmed: %s", e)
+        if not done:
+            return []
         ids = {str(n.get("m")) for n in done}
 
         def drop(l):
             l["nts"] = [x for x in l.get("nts") or [] if not (isinstance(x, dict) and str(x.get("m")) in ids)]
-        if done:
-            self.lists.update(drop)
-        return [Removal(str(n["o"]), n.get("ref"), n.get("c")) for n in done]
+        self.lists.update(drop)
+        return self._notices({"nts": done})
 
     def _verify_key(self) -> bytes:
         if self._attestation_key is None:
             r = json.loads(self.t.get("/api/verify/key"))
             bundle = unb64(r["bundle"])
-            if b64(fingerprint(bundle)) != r["fp"]:
-                raise SecurityError("attestation key")
+            # pinned: the fingerprint in the same answer proves nothing
+            if b64(fingerprint(bundle)) not in self._attestation_keys:
+                raise SecurityError("the attestation key is not one of the pinned keys")
             self._attestation_key = bundle
         return self._attestation_key
+
+    @staticmethod
+    def _group_key(raw) -> dict:
+        """A mailbox key of the shape {k: base64 of 32 bytes, kv: int >= 1, p: view id (UUID)}; else SecurityError."""
+        g = from_json(raw)
+        if not isinstance(g, dict) or not isinstance(g.get("k"), str) or not isinstance(g.get("p"), str):
+            raise SecurityError("a mailbox key of the wrong shape")
+        kv = g.get("kv", 1)
+        if isinstance(kv, bool) or not isinstance(kv, int) or kv < 1 or kv > 0x7FFFFFFF:
+            raise SecurityError("a mailbox key version that is not a number")
+        if len(unb64(g["k"])) != 32:
+            raise SecurityError("a mailbox key of the wrong length")
+        view_aad(g["p"], kv)  # the view id must be a UUID
+        return {"k": g["k"], "kv": kv, "p": g["p"]}
 
     def _customers(self, lst: dict) -> list:
         ins = entries(lst, "in")
@@ -200,42 +267,62 @@ class MonsterBusiness:
             return []
         sync = self.t.post("/api/v2/sync", {"mailboxes": [{"m": e.get("m")} for e in ins]})
         upserts = {str(u.get("mailbox")): u for u in sync.get("upserts") or [] if isinstance(u, dict)}
-        owners = self.lists.keys(lst, [str(e.get("o")) for e in ins])
+        owners = self.lists.keys(lst, [e.get("o") for e in ins if isinstance(e.get("o"), str)])
         group_keys = {}
         for e in ins:
-            m, owner = str(e.get("m")), str(e.get("o"))
-            up, k = upserts.get(m), owners.get(owner)
+            m, owner = str(e.get("m")), e.get("o")
+            up, k = upserts.get(m), owners.get(owner) if isinstance(owner, str) else None
             if up is None or k is None or k.changed:
                 continue
             context = "mailbox:" + m
             try:
+                # signed by the customer's pinned key only (§8.3): never unsigned, never by one of our own identities
                 opened = self.lists.open_box(lst, context, unb64(up["wrappedKey"]))
-                group_keys[m] = from_json(opened.verified_by(k.bundle, context))
+                group_keys[m] = self._group_key(opened.verified_by(k.bundle, context))
             except Exception as x:  # noqa: BLE001 - this customer's card stays unavailable
                 log.warning("A mailbox key does not open: %s", x)
-        ids = sorted({g["p"] for g in group_keys.values() if isinstance(g, dict) and isinstance(g.get("p"), str)})
-        views = self.t.post("/api/v2/views/read", {"ids": ids}).get("views") or {} if ids else {}
+        ids = sorted({g["p"] for g in group_keys.values()})
+        views = {}
+        if ids:
+            got = self.t.post("/api/v2/views/read", {"ids": ids}).get("views")
+            views = got if isinstance(got, dict) else {}
         out = []
         for e in ins:
             m = str(e.get("m"))
             if m not in upserts:
                 continue  # the mailbox is gone: no longer a customer
-            g, contact = group_keys.get(m), None
-            view = views.get(g["p"]) if g else None
-            if g and view and view.get("keyVersion") == g.get("kv", 1):
-                try:
-                    opened = from_json(aead_open(unb64(g["k"]), unb64(view["data"]), view_aad(g["p"], g.get("kv", 1))))
-                    contact = opened.get("c") if isinstance(opened.get("c"), dict) else None
-                except Exception as x:  # noqa: BLE001
-                    log.warning("A view does not open: %s", x)
-            dr = e.get("dr") if isinstance(e.get("dr"), dict) else {}
-            c = Customer(str(e.get("o")), e.get("c"), dr.get("id"), dr.get("ref"), [], contact)
-            for f in dr.get("f") or []:
-                fld = Field(str(f.get("t", "")), f.get("e"), int(f.get("l", 0) or 0), str(f.get("s", "")))
-                try:
-                    fld.verified = attestation_level(fld.type, c.entry(fld), self._verify_key())
-                except Exception:  # noqa: BLE001 - the key could not be had: nothing is marked
-                    fld.verified = 0
-                c.fields.append(fld)
-            out.append(c)
+            try:
+                out.append(self._customer(e, group_keys.get(m), views))
+            except Exception as x:  # noqa: BLE001 - one entry that does not check out: reported without its card
+                log.warning("A customer is not readable: %s", x)
+                dr = e.get("dr") if isinstance(e.get("dr"), dict) else {}
+                out.append(Customer(_str(e.get("o")) or "", _str(e.get("c")), _str(dr.get("id")), _str(dr.get("ref")), [], None))
         return out
+
+    def _customer(self, e: dict, g: dict | None, views: dict) -> Customer:
+        contact = None
+        view = views.get(g["p"]) if g else None
+        if g and isinstance(view, dict) and not isinstance(view.get("keyVersion"), bool) and view.get("keyVersion") == g["kv"]:
+            try:
+                opened = from_json(aead_open(unb64(g["k"]), unb64(view["data"]), view_aad(g["p"], g["kv"])))
+                contact = opened.get("c") if isinstance(opened, dict) and isinstance(opened.get("c"), dict) else None
+            except Exception as x:  # noqa: BLE001
+                log.warning("A view does not open: %s", x)
+        dr = e.get("dr") if isinstance(e.get("dr"), dict) else {}
+        c = Customer(str(e.get("o")), e.get("c"), dr.get("id"), dr.get("ref"), [], contact)
+        for f in dr.get("f") or []:
+            if not isinstance(f, dict):
+                continue
+            level = f.get("l", 0)
+            fld = Field(str(f.get("t", "")), _str(f.get("e")), level if isinstance(level, int) and not isinstance(level, bool) else 0,
+                        str(f.get("s", "")))
+            try:
+                fld.verified = attestation_level(fld.type, c.entry(fld), self._verify_key(), c.user_id)
+            except Exception:  # noqa: BLE001 - the key could not be had: nothing is marked
+                fld.verified = 0
+            c.fields.append(fld)
+        return c
+
+
+def _str(v) -> str | None:
+    return v if isinstance(v, str) else None

@@ -8,19 +8,19 @@ decrypted here, never on our server. Treat the key like a password.
 
 ## Build
 
-Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.0.0'`):
+Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.1.0'`):
 
 ```xml
 <dependency>
   <groupId>monster.mycontact</groupId>
   <artifactId>monster-business</artifactId>
-  <version>1.0.0</version>
+  <version>1.1.0</version>
 </dependency>
 ```
 
 From the sources:
 
-    ./gradlew build      # tests, build/libs/monster-business-1.0.0.jar, and -all.jar: the command line with everything in it
+    ./gradlew build      # tests, build/libs/monster-business-1.1.0.jar, and -all.jar: the command line with everything in it
 
 ## Use from Java
 
@@ -42,14 +42,23 @@ try (MonsterBusiness monster = MonsterBusiness.login(System.getenv("MONSTER_API_
 }
 ```
 
-`pull()` returns all current customers each time. A customer who stops sharing appears once in `removed`; that pull
-confirms the notice into the customer's own sharing log.
+`pull()` returns all current customers each time. A customer who stops sharing appears in `removed`; the pull confirms
+the notice into the customer's own sharing log at its end, after the customers were read. An error before that leaves
+the notice for the next pull, and one that cannot be confirmed now comes again, so handle removals idempotently. To lose
+none even if your program stops right after the pull: `pull(false)`, store `getRemoved()`, then
+`confirmRemovals(pull.getRemoved())`. A customer whose data do not check out (a key not signed by the customer, a view
+that does not open) is listed with `contact` null; the others are not affected.
+
+`getVerified()` counts only attestations the server signed for that customer's own account (statements of version 2),
+checked against the attestation key built into the library. For a key rotation: `login(key, server, attestationKeys)`
+or `MONSTER_ATTESTATION_FP` (comma-separated fingerprints).
 
 ## Command line
 
-    MONSTER_API_KEY=mcm_… java -jar monster-business-1.0.0-all.jar pull [--out customers.json] [--state DIR]
+    MONSTER_API_KEY=mcm_… java -jar monster-business-1.1.0-all.jar pull [--out customers.json] [--state DIR]
 
-prints `{at, customers, removed}` as JSON, the same as the Python package. `--state` is where the list's rollback mark is kept: the client notices if the server ever
+prints `{at, customers, removed}` as JSON, the same as the Python package; the removals are confirmed after the output
+is written. `--state` is where the list's rollback mark is kept: the client notices if the server ever
 hands out an older copy of the list. The default is `$MONSTER_STATE_DIR` or `~/.local/state/monster-business`.
 
 ## Docker: the bridge
@@ -57,10 +66,16 @@ hands out an older copy of the list. The default is `$MONSTER_STATE_DIR` or `~/.
 For systems in any language: the bridge runs **at the company** and holds the API key. It serves the decrypted data as
 plain JSON on the company's own network. The data never reach mycontact.monster in the clear.
 
+    install -m 600 /dev/null monster-bridge.env        # readable by you only; then put in two lines:
+    #   MONSTER_API_KEY=mcm_…
+    #   MONSTER_BRIDGE_TOKEN=<at least 32 random characters>
     docker run -d --name monster-bridge -p 127.0.0.1:8080:8080 -v monster-bridge:/data \
-      -e MONSTER_API_KEY=mcm_… -e MONSTER_BRIDGE_TOKEN=<at least 32 random characters> ghcr.io/gongsearch/monster-business:1.0.0
+      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.1.0
 
-The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.0.0`).
+The key and token go in a file, not on the command line, where they would end up in your shell history and in the
+process list.
+
+The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.1.0`).
 
 Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`:
 
@@ -73,15 +88,17 @@ Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`
 | `GET /health` | `{ok, version}`, without the token |
 
 **What to know:**
-- **Removals are reported once** by `/pull`. The bridge also keeps them in its log in the volume `/data`, so a caller
-  that missed an answer fetches them with `/removed?after=<last n it handled>`.
+- **Removals** come in the answer of `/pull`. The bridge first writes them into its log in the volume `/data` (synced
+  to disk) and only then confirms them to the customers, so a caller that missed an answer fetches them with
+  `/removed?after=<last n it handled>`. A removal that could not be confirmed comes again, but is logged once.
 - **The volume** also keeps the list's rollback mark. Keep it.
 - **Errors:** the server's answers come through with their status, e.g. 402 `credit_low` while the prepaid credit is
   overdrawn.
 - **No TLS of its own:** run it on a private network or behind your reverse proxy, never reachable from the internet.
 - **Your webhook** (§9 of PROTOCOL.md) goes to your own system, which then calls `POST /pull`.
-- **Without Docker:** `java -jar monster-business-1.0.0-all.jar serve [--port 8080] [--host 0.0.0.0] [--state DIR]` does the
-  same.
+- **Without Docker:** `java -jar monster-business-1.1.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
+  same. It listens on 127.0.0.1 unless `--host` or `MONSTER_BRIDGE_HOST` says otherwise (the image sets 0.0.0.0 inside
+  its container). The state directory is created readable by you only (700).
 
 ## Webhooks
 

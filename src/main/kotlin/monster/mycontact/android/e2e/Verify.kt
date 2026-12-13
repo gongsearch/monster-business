@@ -12,6 +12,10 @@ import java.util.Locale
  * Verification (docs/e2e-spec.md §7.13 in the API repo): attestations the server signed for values it checked itself
  * (a mail address it sent a code to, the eID's data, a company name from VIES). They sit on the entry they are about as
  * vf: [{st, sg, s}]; the same as the web's src/e2e/verify.js and matchkeys.js, checked with dev/verify-vectors.json.
+ *
+ * Statements are version 2 (security review B1): {at,h,iss,l,m,t,u,v:2}, u the account whose data was checked. A mark
+ * holds only on that account's data (owner): copying values and vf onto another account's card gives no mark. Version 1
+ * (without u) is no longer accepted.
  */
 object Verify {
     const val MAX = 5
@@ -51,9 +55,11 @@ object Verify {
     fun hash(type: String, salt: String, key: String): String =
         Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest("monster-vf-v1\n$type\n$salt\n$key".toByteArray(Charsets.UTF_8)))
 
-    /** The statement's fields, or null if it is not one. */
-    fun parse(st: String?): JSONObject? = try {
-        JSONObject(st ?: "").takeIf { it.optInt("v") == 1 && it.opt("t") is String && it.opt("h") is String }
+    /** The statement's fields, or null if it is not one, or not about the account [owner] (B1). */
+    fun parse(st: String?, owner: String?): JSONObject? = try {
+        JSONObject(st ?: "").takeIf {
+            it.opt("v") == 2 && it.opt("t") is String && it.opt("h") is String && it.opt("u") is String && owner != null && it.getString("u") == owner
+        }
     } catch (_: Exception) {
         null
     }
@@ -83,15 +89,18 @@ object Verify {
         else -> emptyList()
     }
 
-    /** Drops attestations whose value changed (the owner's client, before saving; recipients check anyway). */
-    fun prune(profile: JSONObject): JSONObject {
+    /**
+     * Drops attestations whose value changed, and those not about this account (owner: its id), before saving
+     * (the owner's client; recipients check anyway).
+     */
+    fun prune(profile: JSONObject, owner: String): JSONObject {
         val holders = LinkedHashSet<JSONObject>()
         for (type in TYPES) holders.addAll(places(profile, type))
         for (holder in holders) {
             val vf = holder.optJSONArray("vf") ?: continue
             val keep = JSONArray()
             for (v in Json.objects(vf)) {
-                val st = parse(v.optString("st")) ?: continue
+                val st = parse(v.optString("st"), owner) ?: continue
                 val type = st.getString("t")
                 if (holder !in places(profile, type)) continue
                 val key = keyOf(type, holder) ?: continue
@@ -104,13 +113,14 @@ object Verify {
 
     /**
      * Attaches the attestations of a result to the entries they fit: the types attached. An attestation replaces an
-     * older one of the same type and method on that entry.
+     * older one of the same type and method on that entry. owner: the account the profile belongs to (statements about
+     * another account are left out).
      */
-    fun attach(profile: JSONObject, attestations: JSONArray?): Pair<List<String>, List<JSONObject>> {
+    fun attach(profile: JSONObject, attestations: JSONArray?, owner: String): Pair<List<String>, List<JSONObject>> {
         val attached = mutableListOf<String>()
         val unmatched = mutableListOf<JSONObject>()
         for (a in Json.objects(attestations)) {
-            val st = parse(a.optString("st")) ?: continue
+            val st = parse(a.optString("st"), owner) ?: continue
             val type = a.optString("t")
             val key = when (type) {
                 "mail" -> mailKey(a.optString("value"))
@@ -125,7 +135,7 @@ object Verify {
             }
             for (holder in fits) {
                 val others = Json.objects(holder.optJSONArray("vf")).filter { v ->
-                    val s = parse(v.optString("st"))
+                    val s = parse(v.optString("st"), owner)
                     !(s != null && s.optString("t") == st.optString("t") && s.optString("m") == st.optString("m"))
                 }
                 val vf = JSONArray().put(JSONObject().put("st", a.getString("st")).put("sg", a.getString("sg")).put("s", a.getString("s")))
@@ -138,7 +148,7 @@ object Verify {
     }
 
     /** Takes a checked value over into the profile (replacing the first address), then attaches it. */
-    fun adopt(profile: JSONObject, a: JSONObject) {
+    fun adopt(profile: JSONObject, a: JSONObject, owner: String) {
         when (a.optString("t")) {
             "name" -> {
                 val n = profile.optJSONObject("n") ?: JSONObject().also { profile.put("n", it) }
@@ -158,7 +168,7 @@ object Verify {
                 target.put("s", v.getString("s")).put("pc", v.getString("pc")).put("c", v.getString("c"))
             }
         }
-        attach(profile, JSONArray().put(a))
+        attach(profile, JSONArray().put(a), owner)
     }
 
     // ------------------------------------------------------------------ checking
@@ -168,23 +178,32 @@ object Verify {
     @Volatile private var key: Identity.PublicBundle? = null
     private val checked = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
-    /** The server's attestation key from GET /api/verify/key ({bundle, fp}), its fingerprint checked; cached. */
+    /**
+     * The server's attestation key from GET /api/verify/key ({bundle, fp}); cached. Its fingerprint must be one of the
+     * pinned ones (Pins.attestationFps, security review B19), not only the one in the same answer. It also signs the
+     * company statements (Business.checkStatement).
+     */
     fun attestationKey(fetch: (String) -> ByteArray): Identity.PublicBundle {
         key?.let { return it }
         val r = JSONObject(String(fetch("/api/verify/key"), Charsets.UTF_8))
         val bundle = Identity.PublicBundle(Base64.getDecoder().decode(r.getString("bundle")))
-        if (Base64.getEncoder().encodeToString(bundle.fingerprint()) != r.getString("fp")) throw SecurityException("attestation key")
+        val fp = Base64.getEncoder().encodeToString(bundle.fingerprint())
+        if (fp != r.getString("fp") || fp !in Pins.attestationFps) throw SecurityException("attestation key")
         key = bundle
         return bundle
     }
 
-    /** The checked statements of a value (empty if none holds). Blocking (it may fetch the key once). */
-    fun marks(type: String, value: JSONObject?, fetch: (String) -> ByteArray): List<Mark> {
+    /**
+     * The checked statements of a value (empty if none holds). owner: the account the value belongs to (own profile:
+     * my id; a received contact: its owner; a data-request answer: the answering account); null: nothing holds.
+     * Blocking (it may fetch the key once).
+     */
+    fun marks(type: String, value: JSONObject?, owner: String?, fetch: (String) -> ByteArray): List<Mark> {
         val vf = value?.optJSONArray("vf") ?: return emptyList()
         val key = keyOf(type, value) ?: return emptyList()
         val out = mutableListOf<Mark>()
         for (v in Json.objects(vf)) {
-            val st = parse(v.optString("st")) ?: continue
+            val st = parse(v.optString("st"), owner) ?: continue
             if (st.optString("t") != type || hash(type, v.optString("s"), key) != st.optString("h")) continue
             val id = v.optString("st") + "\n" + v.optString("sg")
             val ok = checked[id] ?: run {

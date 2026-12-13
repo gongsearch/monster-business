@@ -4,6 +4,7 @@ import monster.mycontact.android.api.ApiException
 import monster.mycontact.crypto.AccountKeys
 import monster.mycontact.crypto.Aead
 import monster.mycontact.crypto.Tokens
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
@@ -152,8 +153,8 @@ object Store {
 
     // ------------------------------------------------------------------ views
 
-    /** The photo a group's members see: its own, the account's, or none. */
-    fun effectivePhoto(record: JSONObject, globalPhoto: JSONObject?): JSONObject? = when (record.optString("pm")) {
+    /** The photo a group's members see: its own, the account's, or none (a group answering a data request: none, B4). */
+    fun effectivePhoto(record: JSONObject, globalPhoto: JSONObject?): JSONObject? = if (record.has("br")) null else when (record.optString("pm")) {
         "own" -> record.optJSONObject("ph")
         "none" -> null
         else -> globalPhoto
@@ -167,7 +168,7 @@ object Store {
             val key = B64.dec(r.getString("k"))
             val kv = r.optInt("kv", 1)
             val viewId = r.getString("p")
-            val view = Contact.renderView(profile, r.getString("u"), effectivePhoto(r, globalPhoto))
+            val view = Contact.renderView(profile, r.getString("u"), effectivePhoto(r, globalPhoto), nameAllowed(r))
             val aad = Tokens.viewAad(UUID.fromString(viewId), kv)
             var attempt = 1
             while (true) {
@@ -192,6 +193,15 @@ object Store {
         }
         if (changed.isNotEmpty()) for (listener in viewListeners) listener(c, changed)
         return changed
+    }
+
+    /**
+     * The name parts a group may show: all (null) for an ordinary group; for one answering a company's data request
+     * (br) only the parts of the name types chosen for it (bn; none if not recorded), security review B4.
+     */
+    fun nameAllowed(record: JSONObject): Set<String>? {
+        if (!record.has("br")) return null
+        return Json.strings(record.optJSONArray("bn") ?: JSONArray()).filter { it in Contact.NAME_TYPES }.flatMap { Contact.nameParts(it) }.toSet()
     }
 
     fun deleteView(c: Ctx, viewId: String) {

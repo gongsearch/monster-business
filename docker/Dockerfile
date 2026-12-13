@@ -13,7 +13,9 @@ RUN addgroup -S monster && adduser -S -G monster -h /data monster \
 COPY monster-business.jar LICENSE /opt/monster-business/
 
 USER monster
-ENV MONSTER_STATE_DIR=/data PORT=8080
+# inside its own network namespace the bridge listens on all of the container's addresses (publish the port on
+# 127.0.0.1 or a private address only); outside Docker it defaults to 127.0.0.1
+ENV MONSTER_STATE_DIR=/data PORT=8080 MONSTER_BRIDGE_HOST=0.0.0.0
 VOLUME ["/data"]
 EXPOSE 8080
 HEALTHCHECK --interval=60s --timeout=5s --start-period=20s \

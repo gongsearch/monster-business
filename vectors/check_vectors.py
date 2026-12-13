@@ -192,8 +192,9 @@ def vf_hash(t: str, salt: str, key: str) -> str:
     return b64(hashlib.sha256(("monster-vf-v1\n" + t + "\n" + salt + "\n" + key).encode()).digest())
 
 
-def level(t: str, value, attestation_bundle: bytes) -> int:
-    """The highest level of the value's valid attestations of type t (0: none)."""
+def level(t: str, value, attestation_bundle: bytes, user: str) -> int:
+    """The highest level of the value's valid attestations of type t for the account user (0: none). Statements of
+    version 2 only, naming that account (u)."""
     if not isinstance(value, dict) or t == "phone":
         return 0
     key = match_key(t, value)
@@ -201,7 +202,7 @@ def level(t: str, value, attestation_bundle: bytes) -> int:
     for a in (value.get("vf") or [])[:5]:
         try:
             st = json.loads(a["st"])
-            if st.get("v") != 1 or st.get("t") != t or vf_hash(t, a["s"], key or "") != st.get("h") or key is None:
+            if st.get("v") != 2 or st.get("t") != t or st.get("u") != user or vf_hash(t, a["s"], key or "") != st.get("h") or key is None:
                 continue
             if verify(attestation_bundle, "monster-attestation", bytes(32), a["st"].encode(), unb64(a["sg"])):
                 best = max(best, int(st.get("l", 0)))
@@ -261,6 +262,13 @@ def check_steps(v: dict):
     assert match_key("mail", {"a": at["value"]}) == at["matchKey"]
     assert vf_hash(at["type"], at["s"], at["matchKey"]) == at["h"] == json.loads(at["st"])["h"]
     assert verify(att, "monster-attestation", bytes(32), at["st"].encode(), unb64(at["sg"]))
+    assert json.loads(at["st"])["u"] == at["user"]
+
+    def entry(x):
+        return {"a": at["value"], "vf": [{"st": x["st"], "sg": x["sg"], "s": x["s"]}]}
+    assert level("mail", entry(at), att, at["user"]) == at["level"]
+    for x in at["notAccepted"]:
+        assert level("mail", entry(x), att, x["user"]) == 0, x["why"]
     for raw, want in at["norm"]:
         assert norm(raw) == want, (raw, norm(raw), want)
 
@@ -322,7 +330,7 @@ class Stand:
         if path == "/api/v2/consent/add":
             self.consents.append(body)
             return {}
-        if path == "/api/logout":
+        if path in ("/api/logout", "/api/account/logout"):
             return {}
         raise AssertionError("not a route of a company client: " + path)
 
@@ -337,7 +345,8 @@ EVENT_MAX_AGE = 180 * 86400000
 class Client:
     """The steps of §4–§8, as short as the checks allow."""
 
-    def __init__(self, server: Stand, api_key: str):
+    def __init__(self, server: Stand, api_key: str, attestation_pins: list):
+        self.pins = attestation_pins
         m = re.fullmatch(r"mcm_([A-Za-z0-9_-]{8,24})\.([A-Za-z0-9_-]{43})", api_key)
         key_id, secret = m.group(1), unb64url(m.group(2))
         self.t = server
@@ -433,17 +442,6 @@ class Client:
     # §8 the pull
     def pull(self):
         lst = self.update()
-        removed = []
-        if lst.get("nts"):
-            prof = self.t.post("/api/v2/account/data", {})
-            name = json.loads(aead_open(derive(self.ak, "profile"), unb64(prof["data"]), ("monster-profile:" + self.user).encode())).get("n", {})
-            for n in lst["nts"]:
-                to = self.bundles(lst, [n["o"]])[n["o"]]
-                box = box_seal(to, "consent:" + n["o"], canonical({"n": name}).encode())
-                self.t.post("/api/v2/consent/add", {"user": n["o"], "counterpart": self.user, "action": "notice_seen", "name": b64(box)})
-                removed.append({"userId": n["o"], "ref": n.get("ref"), "at": n.get("c")})
-            done = {n["m"] for n in lst["nts"]}
-            lst = self.update(lambda l: l.__setitem__("nts", [x for x in l.get("nts", []) if x["m"] not in done]))
         owners = self.bundles(lst, [e["o"] for e in lst["in"]])
         sync = self.t.post("/api/v2/sync", {"mailboxes": [{"m": e["m"]} for e in lst["in"]]})
         ups = {u["mailbox"]: u for u in sync["upserts"]}
@@ -458,7 +456,8 @@ class Client:
         views = self.t.post("/api/v2/views/read", {"ids": sorted({k["p"] for k in keys.values()})})["views"]
         att = json.loads(self.t.get("/api/verify/key"))
         att_bundle = unb64(att["bundle"])
-        assert b64(hashlib.sha256(att_bundle).digest()) == att["fp"]
+        # pinned: compared with the fingerprints built into the client, not with the one in the same answer
+        assert b64(hashlib.sha256(att_bundle).digest()) in self.pins
         customers = []
         for e in lst["in"]:
             if e["m"] not in ups:
@@ -475,17 +474,29 @@ class Client:
                 if i == "n":
                     return contact.get("n")
                 return next((x for part in ("m", "p", "a", "e") for x in contact.get(part, []) if x.get("id") == i), None)
-            fields = [{"t": f["t"], "e": f["e"], "l": f["l"], "s": f["s"], "verified": level(f["t"], entry(f["e"]), att_bundle)}
+            fields = [{"t": f["t"], "e": f["e"], "l": f["l"], "s": f["s"], "verified": level(f["t"], entry(f["e"]), att_bundle, e["o"])}
                       for f in dr.get("f", [])]
             customers.append({"userId": e["o"], "since": e.get("c"), "request": dr.get("id"), "ref": dr.get("ref"),
                               "fields": fields, "contact": contact})
+        # the removal notices last, once the customers were read (§7: never confirmed before the pull succeeded)
+        removed = []
+        if lst.get("nts"):
+            prof = self.t.post("/api/v2/account/data", {})
+            name = json.loads(aead_open(derive(self.ak, "profile"), unb64(prof["data"]), ("monster-profile:" + self.user).encode())).get("n", {})
+            for n in lst["nts"]:
+                to = self.bundles(lst, [n["o"]])[n["o"]]
+                box = box_seal(to, "consent:" + n["o"], canonical({"n": name}).encode())
+                self.t.post("/api/v2/consent/add", {"user": n["o"], "counterpart": self.user, "action": "notice_seen", "name": b64(box)})
+                removed.append({"userId": n["o"], "ref": n.get("ref"), "at": n.get("c")})
+            done = {n["m"] for n in lst["nts"]}
+            lst = self.update(lambda l: l.__setitem__("nts", [x for x in l.get("nts", []) if x["m"] not in done]))
         return {"customers": customers, "removed": removed}, lst
 
 
 def check_scenario(v: dict):
     sc = v["scenario"]
     server = Stand(sc["server"])
-    client = Client(server, sc["apiKey"])
+    client = Client(server, sc["apiKey"], [v["attestation"]["key"]["fp"]])  # the vectors' key stands in for the pinned one
     got, lst = client.pull()
     want = sc["expect"]
     assert canonical(got["customers"]) == canonical(want["pull"]["customers"]), "customers differ"

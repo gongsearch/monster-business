@@ -26,7 +26,8 @@ VERSION=$(sed -n "s/^version = '\(.*\)'/\1/p" build.gradle)
 rm -rf build/staging build/central-bundle.zip
 ./gradlew -q clean build publishMavenPublicationToStagingRepository -Psign
 (cd build/staging && find . -name 'maven-metadata*' -delete && zip -qr ../central-bundle.zip .)
-curl -fsS -X POST -H "Authorization: Bearer $MONSTER_CENTRAL_TOKEN" -F "bundle=@build/central-bundle.zip" \
+# the token goes to curl as a config on stdin (printf is built into the shell), never on a command line others can see in ps
+printf 'header = "Authorization: Bearer %s"\n' "$MONSTER_CENTRAL_TOKEN" | curl -fsS -K - -X POST -F "bundle=@build/central-bundle.zip" \
   "https://central.sonatype.com/api/v1/publisher/upload?publishingType=USER_MANAGED&name=monster-business-$VERSION"
 echo
 echo "uploaded monster-business $VERSION: check and publish it at https://central.sonatype.com/publishing/deployments"

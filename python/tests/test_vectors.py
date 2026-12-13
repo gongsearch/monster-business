@@ -38,7 +38,7 @@ class Stand:
         s = self.s
         if path == "/api/b/v1/login":
             return s["login"]
-        if path == "/api/logout":
+        if path == "/api/account/logout":
             return {}
         if path == "/api/v2/account/data":
             return s["accountData"]
@@ -99,10 +99,15 @@ class VectorsTest(unittest.TestCase):
     def test_attestation(self):
         a = self.v["attestation"]
         key = unb64(a["key"]["bundle"])
-        entry = {"a": a["value"], "vf": [{"st": a["st"], "sg": a["sg"], "s": a["s"]}]}
-        self.assertEqual(1, attestation_level("mail", entry, key))
-        self.assertEqual(0, attestation_level("mail", dict(entry, a="other@example.org"), key))
-        self.assertEqual(0, attestation_level("name", entry, key))
+
+        def entry(x):
+            return {"a": a["value"], "vf": [{"st": x["st"], "sg": x["sg"], "s": x["s"]}]}
+        self.assertEqual(2, json.loads(a["st"])["v"])
+        self.assertEqual(a["level"], attestation_level("mail", entry(a), key, a["user"]))
+        self.assertEqual(0, attestation_level("mail", dict(entry(a), a="other@example.org"), key, a["user"]))
+        self.assertEqual(0, attestation_level("name", entry(a), key, a["user"]))
+        for x in a["notAccepted"]:
+            self.assertEqual(0, attestation_level("mail", entry(x), key, x["user"]), x["why"])
 
     def test_negative(self):
         me = Identity(bytes.fromhex(self.v["login"]["identitySeedHex"]))
@@ -127,7 +132,7 @@ class VectorsTest(unittest.TestCase):
     def test_scenario(self):
         sc = self.v["scenario"]
         server = Stand(sc["server"])
-        with MonsterBusiness.login(sc["apiKey"], transport=server) as monster:
+        with MonsterBusiness.login(sc["apiKey"], transport=server, attestation_keys=[sc["server"]["verifyKey"]["fp"]]) as monster:
             pull = monster.pull().to_json()
             ak = monster._ak
         want = sc["expect"]
@@ -150,7 +155,29 @@ class VectorsTest(unittest.TestCase):
         self.assertEqual(wl["fps"], final["fps"])
         self.assertEqual(sorted(wl["ev"]), sorted(final["ev"]))
         self.assertEqual(wl["x-web"], final["x-web"])
-        self.assertIn("/api/logout", server.calls)
+        self.assertIn("/api/account/logout", server.calls)
+
+    def test_attestation_key_is_pinned(self):
+        """The stand-in's key is the vectors' own, not a pinned one: nothing is verified, the pull goes on (B19)."""
+        sc = self.v["scenario"]
+        with MonsterBusiness.login(sc["apiKey"], transport=Stand(sc["server"])) as monster:
+            pull = monster.pull().to_json()
+        anna = next(c for c in pull["customers"] if c["userId"] == self.v["ids"]["anna"])
+        self.assertIsNotNone(anna["contact"])
+        self.assertEqual([0, 0, 0], [f["verified"] for f in anna["fields"]])
+
+    def test_attestation_pins(self):
+        from monster_business.client import ATTESTATION_KEY, DEVELOPMENT_ATTESTATION_KEY, attestation_keys_for
+        if os.environ.get("MONSTER_ATTESTATION_FP"):
+            self.skipTest("MONSTER_ATTESTATION_FP is set")
+        self.assertEqual([ATTESTATION_KEY], attestation_keys_for("https://mycontact.monster"))
+        self.assertEqual([ATTESTATION_KEY], attestation_keys_for("https://localhost.example.org"))
+        self.assertEqual([ATTESTATION_KEY, DEVELOPMENT_ATTESTATION_KEY], attestation_keys_for("http://127.0.0.1:8090"))
+        os.environ["MONSTER_ATTESTATION_FP"] = "a=, b="
+        try:
+            self.assertEqual(["a=", "b="], attestation_keys_for("https://mycontact.monster"))
+        finally:
+            del os.environ["MONSTER_ATTESTATION_FP"]
 
     def test_second_pull_is_quiet(self):
         sc = self.v["scenario"]

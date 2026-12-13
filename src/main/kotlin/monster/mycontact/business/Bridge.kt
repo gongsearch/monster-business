@@ -7,7 +7,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.nio.channels.Channels
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
@@ -18,13 +22,15 @@ import java.util.concurrent.Executors
  * serves the decrypted data as plain JSON to the company's own systems on its own network. The data never reach
  * mycontact.monster in the clear. Every call except /health needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`.
  *
- * - `POST /pull`: pulls now and answers the result ({at, customers, removed}); removals also go into the removal log.
+ * - `POST /pull`: pulls now and answers the result ({at, customers, removed}); removals go into the removal log first
+ *   and are confirmed to the customers only after that.
  * - `GET /customers`: the result of the last pull (pulls first if there was none).
  * - `GET /removed?after=<n>`: the removal log from entry n on ({entries: [{n, userId, ref, at}], last}); kept in the
  *   state directory, so no removal is lost if a caller misses a pull's answer.
  * - `GET /usage`: the metering counters. `GET /health`: {ok, version}, without the token.
  *
- * No TLS of its own: put it on a private network or behind your reverse proxy, never on the internet.
+ * No TLS of its own: put it on a private network or behind your reverse proxy, never on the internet. Without Docker it
+ * listens on 127.0.0.1 unless told otherwise (the image sets MONSTER_BRIDGE_HOST=0.0.0.0 inside its own network).
  */
 class Bridge(
     private val apiKey: String,
@@ -39,16 +45,23 @@ class Bridge(
 
     fun start(host: String, port: Int): HttpServer {
         require(token.length >= 32) { "MONSTER_BRIDGE_TOKEN must have at least 32 characters" }
-        state.mkdirs()
+        FileMarks.privateDirectory(state)
+        // a client that sends its request slowly (or not at all) gives up its thread after a few seconds; read by the
+        // JDK's server once, when it is first used
+        if (System.getProperty("sun.net.httpserver.maxReqTime") == null) System.setProperty("sun.net.httpserver.maxReqTime", REQUEST_SECONDS.toString())
+        if (System.getProperty("sun.net.httpserver.maxRspTime") == null) System.setProperty("sun.net.httpserver.maxRspTime", RESPONSE_SECONDS.toString())
         val http = HttpServer.create(InetSocketAddress(host, port), 0)
         http.createContext("/") { ex -> handle(ex) }
-        http.executor = Executors.newFixedThreadPool(4)
+        http.executor = Executors.newFixedThreadPool(THREADS)
         http.start()
         return http
     }
 
     private fun handle(ex: HttpExchange) {
         try {
+            // the bridge takes no request bodies: read a little (so the request counts as complete) and refuse more
+            val body = ex.requestBody.use { it.readNBytes(MAX_BODY + 1) }
+            if (body.size > MAX_BODY) return send(ex, 413, JSONObject().put("error", "too_large"))
             val path = ex.requestURI.path
             val method = ex.requestMethod
             if (path == "/health" && method == "GET") return send(ex, 200, JSONObject().put("ok", true).put("version", MonsterBusiness.VERSION))
@@ -65,7 +78,11 @@ class Bridge(
             send(ex, if (e.status in 400..599) e.status else 502, JSONObject().put("error", e.code ?: "server"))
         } catch (e: Exception) {
             System.err.println("monster-business bridge: " + (e.message ?: e.toString()))
-            send(ex, 500, JSONObject().put("error", "internal"))
+            try {
+                send(ex, 500, JSONObject().put("error", "internal"))
+            } catch (_: Exception) {
+                // the answer had started already, or the connection is gone
+            }
         } finally {
             ex.close()
         }
@@ -89,38 +106,87 @@ class Bridge(
         }
     }
 
+    /**
+     * Pulls, writes the removals into the removal log (synced to disk), and only then confirms them to the customers:
+     * a removal is never confirmed before it is safe here. One that is not confirmed comes again with the next pull
+     * and is not logged twice.
+     */
     private fun pull(): JSONObject = withClient { c ->
-        val result = c.pull().toJson()
-        append(result.getJSONArray("removed"))
+        val pull = c.pull(false)
+        val result = pull.toJson()
+        append(pull.removed)
+        if (pull.removed.isNotEmpty()) {
+            try {
+                c.confirmRemovals(pull.removed)
+            } catch (e: ApiException) {
+                if (e.status == 401) throw e // logs in again and pulls once more (the log has them already)
+                System.err.println("monster-business bridge: removals not confirmed yet: " + (e.message ?: e.toString()))
+            } catch (e: Exception) {
+                System.err.println("monster-business bridge: removals not confirmed yet: " + (e.message ?: e.toString()))
+            }
+        }
         last = result
         result
     }
 
     // ------------------------------------------------------------------ the removal log
 
-    private fun append(removed: JSONArray) {
-        if (removed.length() == 0) return
-        var n = lastNumber()
+    private fun same(e: JSONObject) = e.optString("userId") + "\u0000" + e.optString("at") + "\u0000" + e.optString("ref")
+
+    private fun append(removed: List<Removal>) {
+        if (removed.isEmpty()) return
+        val all = entries()
+        val seen = all.map { same(it) }.toMutableSet()
+        var n = all.maxOfOrNull { it.optLong("n") } ?: 0
         val lines = StringBuilder()
-        for (i in 0 until removed.length()) lines.append(JSONObject(removed.getJSONObject(i).toString()).put("n", ++n).toString()).append('\n')
-        if (!removedLog.exists()) {
-            try {
-                Files.createFile(removedLog.toPath(), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
-            } catch (_: UnsupportedOperationException) {
-                removedLog.createNewFile()
-            }
+        for (r in removed) {
+            val e = r.toJson()
+            if (!seen.add(same(e))) continue
+            lines.append(e.put("n", ++n).toString()).append('\n')
         }
-        Files.writeString(removedLog.toPath(), lines, StandardOpenOption.APPEND, StandardOpenOption.SYNC)
+        if (lines.isEmpty()) return
+        // mode 600, appended and synced; never through a symbolic link
+        val options = setOf(StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND, StandardOpenOption.SYNC, LinkOption.NOFOLLOW_LINKS)
+        val channel = try {
+            Files.newByteChannel(removedLog.toPath(), options, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+        } catch (_: UnsupportedOperationException) {
+            Files.newByteChannel(removedLog.toPath(), options)
+        }
+        channel.use { ch ->
+            val buffer = ByteBuffer.wrap(lines.toString().toByteArray(Charsets.UTF_8))
+            while (buffer.hasRemaining()) ch.write(buffer)
+        }
     }
 
-    private fun entries(): List<JSONObject> =
-        if (!removedLog.exists()) emptyList() else removedLog.readLines().filter { it.isNotBlank() }.map { JSONObject(it) }
-
-    private fun lastNumber(): Long = entries().lastOrNull()?.optLong("n") ?: 0
+    /** The log's entries; a damaged line is skipped (and reported), it does not stop the others. */
+    private fun entries(): List<JSONObject> {
+        val bytes = try {
+            Files.newByteChannel(removedLog.toPath(), setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { ch ->
+                Channels.newInputStream(ch).readAllBytes()
+            }
+        } catch (_: NoSuchFileException) {
+            return emptyList()
+        }
+        val out = ArrayList<JSONObject>()
+        for (line in String(bytes, Charsets.UTF_8).split('\n')) {
+            if (line.isBlank()) continue
+            val e = try {
+                JSONObject(line)
+            } catch (_: Exception) {
+                null
+            }
+            if (e == null || e.opt("n") !is Number) {
+                System.err.println("monster-business bridge: a damaged line in ${removedLog.name} is skipped")
+                continue
+            }
+            out.add(e)
+        }
+        return out
+    }
 
     private fun removed(after: Long): JSONObject = synchronized(lock) {
         val all = entries()
-        JSONObject().put("entries", JSONArray(all.filter { it.optLong("n") > after })).put("last", all.lastOrNull()?.optLong("n") ?: 0)
+        JSONObject().put("entries", JSONArray(all.filter { it.optLong("n") > after })).put("last", all.maxOfOrNull { it.optLong("n") } ?: 0)
     }
 
     // ------------------------------------------------------------------ HTTP
@@ -134,5 +200,12 @@ class Bridge(
         ex.responseHeaders.set("Cache-Control", "no-store")
         ex.sendResponseHeaders(status, bytes.size.toLong())
         ex.responseBody.use { it.write(bytes) }
+    }
+
+    private companion object {
+        const val THREADS = 8
+        const val REQUEST_SECONDS = 10
+        const val RESPONSE_SECONDS = 600
+        const val MAX_BODY = 65536
     }
 }

@@ -22,6 +22,8 @@ def _write(path: str, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def main(argv=None) -> int:
@@ -37,14 +39,23 @@ def main(argv=None) -> int:
     try:
         marks = FileMarks(args.state or default_state_dir())
         with MonsterBusiness.login(key, os.environ.get("MONSTER_URL") or SERVER, marks=marks) as monster:
-            text = json.dumps(monster.pull().to_json(), indent=2, ensure_ascii=False) + "\n"
+            # the removals are confirmed only once the result is written out (PROTOCOL.md §7)
+            pull = monster.pull(confirm=False)
+            text = json.dumps(pull.to_json(), indent=2, ensure_ascii=False) + "\n"
+            if args.out:
+                _write(args.out, text)
+            else:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+            if pull.removed:
+                try:
+                    monster.confirm_removed(pull.removed)
+                except Exception as e:  # noqa: BLE001
+                    print("monster-business: removals not confirmed yet, they come again with the next pull: " + (str(e) or type(e).__name__),
+                          file=sys.stderr)
     except Exception as e:  # noqa: BLE001
         print("monster-business: " + (str(e) or type(e).__name__), file=sys.stderr)
         return 1
-    if args.out:
-        _write(args.out, text)
-    else:
-        sys.stdout.write(text)
     return 0
 
 

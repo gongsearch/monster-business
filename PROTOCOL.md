@@ -1,4 +1,4 @@
-# The company client protocol of mycontact.monster, version 1
+# The company client protocol of mycontact.monster, version 1.1
 
 This document describes everything a company's own system does to read the data its customers share with it.
 It is written for developers who build a client in a language other than Java or JavaScript, or who want to check ours.
@@ -224,7 +224,7 @@ POST /api/b/v1/login          {"key": "<id>.<base64 of auth>"}
 - The login sets a session cookie. Send every cookie the server set back with each call. It's marked `Secure`, so keep
   it yourself if your HTTP library drops Secure cookies outside HTTPS.
 - Use HTTPS. Don't follow redirects.
-- End the session with `POST /api/logout`.
+- End the session with `POST /api/account/logout` (`/api/logout` also works).
 
 ### 4.3 What a session of an API key may do
 
@@ -354,13 +354,22 @@ On `rc: 5`, start over: get, open, merge, change and put again. Give up after 10
 A customer's entries can carry **attestations**: statements the server signed after checking a value itself, such as a
 mail address it sent a code to, or a name read from an ID card. They sit on the entry as `vf: [{st, sg, s}]`, at most 5.
 
-**Attestation key:**
+**Attestation key (pinned):**
 - `GET /api/verify/key` → `{bundle, fp}`.
-- Check that `fp` = base64(`SHA-256(bundle)`).
-- Cache it.
+- base64(`SHA-256(bundle)`) must be one of the fingerprints **built into your client**. The `fp` of the same answer
+  proves nothing: a server that lies about the key would lie about its fingerprint too.
+  - production: `pV6+dYqHCycn1iQMg/Rpuh7qI99mH0+RZtk2x3jijro=`
+  - development server (accept it only for a server on your own machine, such as `127.0.0.1` or `localhost`):
+    `HGaJ4ZKDmdCCJr7dO6tE6cGF0jP6bjnmSTY+eFoUsOg=`
+- Keep the fingerprints a list, with a way to set it from outside (the libraries: the option `attestationKeys` /
+  `attestation_keys` or `MONSTER_ATTESTATION_FP`, comma-separated), so a new key can be added before a rotation.
+- A key that is not pinned: count every entry as not verified (0), and go on with the pull.
+- Cache the key.
 
-**Checking one attestation of type `t` on an entry:**
-1. `st` is JSON: `{v: 1, t, h, m, l, at, iss}`. Skip it unless `v = 1` and `st.t = t`.
+**Checking one attestation of type `t` on an entry of customer `C` (their account id, `o` of the list entry):**
+1. `st` is JSON: `{at, h, iss, l, m, t, u, v: 2}` (keys sorted, no spaces; `u` the account whose value the server
+   checked, a UUID string). Skip it unless `v = 2`, `st.t = t` and `st.u = C`. Statements of version 1 (no `u`) no
+   longer count: anyone could copy a value with its mark from someone else's card.
 2. Compute the entry's **match key** `key` for `t` (below). Skip it if there is none.
 3. `h` must equal base64(`SHA-256("monster-vf-v1\n" + t + "\n" + s + "\n" + key)`).
 4. `sg` (base64) must be a valid signature (§3.3) of the bytes of `st`. Use context `monster-attestation` and 32 zero
@@ -404,15 +413,20 @@ When a customer stops sharing, the `removed` event (§5.3) puts a notice into `n
    `{"n": <your n>}`.
 4. `POST /api/v2/consent/add {"user": customer id, "counterpart": your id, "action": "notice_seen", "name": base64(box)}`.
 5. Remove the confirmed notices from `nts` with a list write (§5.5).
-6. Report them as removals: `{userId: o, ref, at: c}`.
+6. Report every notice of `nts` as a removal: `{userId: o, ref, at: c}`.
+
+**Order:** confirm a notice only after the rest of the pull succeeded and the removal is handed over safely (returned
+to the caller, or written to disk first). An error before that leaves the notice in `nts`, so it comes again with the
+next pull. A notice that cannot be confirmed now (a changed key, an error) stays too and is reported again: handle
+removals idempotently. Never drop a notice that wasn't confirmed.
 
 The business terms oblige the company to delete the customer's data within the agreed time, unless the law requires
 keeping them.
 
 ## 8. The pull
 
-1. Load the list (§5.5) and confirm the notices (§7).
-2. Load the list again. For its `in` entries, call:
+1. Load the list (§5.5). Its `nts` are the removals (§7); confirm them at the end, after the steps below succeeded.
+2. For the list's `in` entries, call:
    ```
    POST /api/v2/sync {"mailboxes": [{"m": mailbox id}, …]}
    → {"upserts": [{"mailbox", "wrappedKey", "keyVersion", "viewVersion", "updated"}], "deletes", "retry", "cursor", "full"}
@@ -420,9 +434,13 @@ keeping them.
    Leave out entries without an upsert: their mailbox is gone, and they are no longer customers.
 3. **Group key:**
    - Open `wrappedKey` as a box with context `mailbox:<m>`.
-   - It must be **signed by the customer** (`o`, pinned key, §5.4).
-   - Its plaintext is `{k: group key (base64), kv: key version, p: view id}`.
+   - It must be **signed by the customer** (`o`, pinned key, §5.4): not by one of your own identities, and never
+     unsigned, even for a mailbox in the list's `mig` (that exception is for the apps only).
+   - Its plaintext is `{k: group key (base64, 32 bytes), kv: key version (integer, default 1), p: view id (UUID)}`.
+     Check this shape.
    - Refuse unsigned mailbox keys.
+   - **One customer at a time:** a key or view that fails a check makes only that customer unavailable (`contact` null).
+     It must not stop the pull. Treat a JSON number out of range (`1e400`) as an error, never as infinity.
 4. **Views:** `POST /api/v2/views/read {"ids": [distinct p]}` → `{"views": {id: {data, keyVersion, version}}}`.
    - Use a view only if its `keyVersion` equals `kv`.
    - Open it with `Aead.open(k, data, aad = view id as 16 bytes (UUID, big-endian) ‖ kv as 4 bytes big-endian)`.
@@ -485,7 +503,7 @@ All are `POST` with a JSON body, except `GET /api/verify/key`.
 | `/api/v2/account/data` | §7 |
 | `/api/v2/consent/add` | §7 |
 | `GET /api/verify/key` | §6 |
-| `/api/logout` | ends the session |
+| `/api/account/logout` | ends the session (`/api/logout` is the same) |
 
 These are also open to API keys, but not used by the pull:
 - `/api/v2/business/usage`: the metering counters;
@@ -514,7 +532,7 @@ These are also open to API keys, but not used by the pull:
 | `derived`, `profile`, `list` | `derive()` and the Aead blobs with their AADs |
 | `inboxEvent` | opening a signed box: sender fingerprint, signature frame, plaintext |
 | `mailboxKey`, `view` | the group key and the card, the view's AAD |
-| `attestation` | key, statement, hash, signature, a few `N()` cases |
+| `attestation` | key, statement (version 2, `user` = its `u`, `level`), hash, signature, a few `N()` cases; `notAccepted`: a statement checked for another account (`user`), one about someone else copied over, and one of version 1, all level 0 |
 | `consentName` | an unsigned box. The recipient's seed is given, so you can open your own. |
 | `webhook` | a signature |
 | `negative` | a forged event (signed by someone else), a box under the wrong context, a view under the wrong key version, a changed webhook body: all must fail |
@@ -524,7 +542,9 @@ These are also open to API keys, but not used by the pull:
 `scenario.expect`.
 - **The inbox:** a forged event, Anna's answer to a data request, the same answer replayed, and Ben leaving.
 - **Expected:**
-  - Anna is a customer, with her mail address at level 1;
+  - Anna is a customer, with her mail address at level 1 and her name at level 0 (it carries Mallory's eID mark and an
+    old version-1 mark);
+  - the vectors' attestation key stands in for the pinned one;
   - Ben is reported as removed, and his notice is confirmed;
   - all four inbox entries are applied;
   - the list holds the expected `in`, `fps` and `ev`;
@@ -544,9 +564,12 @@ The events carry `t` in the year 2100, so the vectors never become too old.
   - replays and old events are dropped (§5.3).
 - **Key changes:** without a valid rotation chain, a changed key is not used, and nothing waits on it silently.
 - **List:** the rollback mark is kept on disk; unknown fields are written back unchanged.
-- **Mailbox keys:** they must be signed.
+- **Mailbox keys:** they must be signed by the customer (pinned key), not by your own identities.
+- **Removals:** confirmed only after they were handed over; never dropped unconfirmed (§7).
+- **One customer at a time:** a broken or hostile entry makes that customer unavailable, it never stops the pull.
 - **Views:** they open only under the view id and key version they belong to.
-- **Attestations:** checked against the attestation key, whose `fp` is checked.
+- **Attestations:** checked against the **pinned** attestation key; only statements of version 2 naming the customer's
+  own account (`u`) count.
 - **Keys and data:**
   - the API key, AK and the identity seed stay in memory or in a secret store, never in logs;
   - decrypted customer data are personal data under the GDPR in your systems;
@@ -557,6 +580,20 @@ The events carry `t` in the year 2100, so the vectors never become too old.
 
 - **Version 1 (2026-12-13):** this document; `business-v1.json`; library `monster-business` 1.0.0; Python package
   `mycontact-monster-business` 1.0.0.
+- **Version 1.1 (2026-12-13):** attestation statements of version 2 (`u`, §6), only these count, and only for the
+  customer they name; the attestation key is pinned (§6). `business-v1.json` regenerated (same file name, same layout;
+  new keys, v2 statements, `attestation.notAccepted`). Library `monster-business` 1.1.0, Python package 1.1.0.
+  - **1.1.0 (2026-12-13)**, security review of 2026-12-13 (B1, B19 and):
+    - removals are confirmed only after the pull succeeded and are never dropped (`pull(confirm=false)` with
+      `confirmRemovals` / `confirm_removed`);
+    - a customer with a broken or hostile entry is reported as unavailable instead of stopping the pull;
+    - numbers out of range are refused;
+    - the Java library accepts only mailbox keys the customer signed;
+    - `FileMarks` fails on a damaged file;
+    - the bridge listens on 127.0.0.1 outside Docker, has request timeouts, skips damaged lines of its removal log
+      and writes it without following links;
+    - `verify_webhook` returns False on a malformed header;
+    - logout goes to `/api/account/logout`.
 
 A change that breaks existing clients gets a new version of this document and of the vectors. New event types or
 list fields don't count as breaking: §5.3 and §5.5 already say what to do with unknown ones.

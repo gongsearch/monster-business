@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 import uuid
@@ -239,7 +240,7 @@ class Lists:
     @staticmethod
     def _fresh(lst: dict, e: dict, now: int) -> bool:
         i, t = e.get("i"), e.get("t")
-        if not isinstance(i, str) or not i or isinstance(t, bool) or not isinstance(t, (int, float)):
+        if not isinstance(i, str) or not i or isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
             return False
         if isinstance(lst.get("ev"), dict) and i in lst["ev"]:
             return False

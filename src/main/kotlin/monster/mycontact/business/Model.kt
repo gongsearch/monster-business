@@ -47,13 +47,15 @@ class Customer(val userId: String, val since: String?, val request: String?, val
 
 /**
  * A customer who stopped sharing. Delete their data unless the law requires you to keep them; the customer's log
- * shows when you were told (the notice is confirmed by the pull that returns it).
+ * shows when you were told (the notice is confirmed by the pull that returns it, or by [MonsterBusiness.confirmRemovals]).
+ *
+ * @property mailbox the notice's mailbox, which identifies it for [MonsterBusiness.confirmRemovals] (not in the JSON)
  */
-class Removal(val userId: String, val ref: String?, val at: String?) {
+class Removal @JvmOverloads constructor(val userId: String, val ref: String?, val at: String?, val mailbox: String? = null) {
     fun toJson(): JSONObject = JSONObject().put("userId", userId).put("ref", ref ?: JSONObject.NULL).put("at", at ?: JSONObject.NULL)
 }
 
-/** What [MonsterBusiness.pull] returns: all customers now, and those who stopped sharing since the last pull. */
+/** What [MonsterBusiness.pull] returns: all customers now, and those who stopped sharing and are not confirmed yet. */
 class Pull(val at: String, val customers: List<Customer>, val removed: List<Removal>) {
     /** The same JSON as the command line prints (and as the Python package). */
     fun toJson(): JSONObject = JSONObject().put("at", at).put("customers", JSONArray(customers.map { it.toJson() }))

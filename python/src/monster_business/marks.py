@@ -27,12 +27,15 @@ class FileMarks:
         self.path = os.path.join(directory, "list-marks.json")
 
     def _read(self) -> dict:
+        """The marks; empty only if the file does not exist. An unreadable or damaged file fails (closed)."""
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
-            return data if isinstance(data, dict) else {}
         except FileNotFoundError:
             return {}
+        if not isinstance(data, dict):
+            raise ValueError("The rollback marks in " + self.path + " are damaged; fix or remove the file to start anew.")
+        return data
 
     def get(self, name: str) -> int | None:
         v = self._read().get(name)

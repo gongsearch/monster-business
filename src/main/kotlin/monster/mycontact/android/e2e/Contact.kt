@@ -38,6 +38,16 @@ object Contact {
         "cp" to listOf("nm", "p", "m"),
     )
     private val NAME_FIELDS = listOf("f", "g", "m", "p", "s", "c", "lf")
+
+    /** The name types a data request can ask for (a request group's record field bn lists the chosen ones, B4). */
+    val NAME_TYPES = listOf("name", "company")
+
+    /** The parts of the name object a name type stands for. */
+    fun nameParts(type: String): List<String> = when (type) {
+        "name" -> listOf("p", "g", "m", "f", "s")
+        "company" -> listOf("c", "lf")
+        else -> emptyList()
+    }
     private val PERSON = listOf("p", "g", "m", "f", "s")
     private val ENTITIES = mapOf("amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'", "nbsp" to " ")
     private val phones by lazy { PhoneNumberUtil.getInstance() }
@@ -323,14 +333,31 @@ object Contact {
 
     /**
      * The view one group sees (ViewRenderer): the entries visible to the group, without their group lists; photo the
-     * group sees ({id, k, t}) or null.
+     * group sees ({id, k, t}) or null. names: for a group answering a company's data request, the parts of the name
+     * object it may see (an allow-list, security review B4), with only the attestations of the name types they make
+     * up; null: the whole name object (ordinary groups).
      */
-    fun renderView(profile: JSONObject, groupId: String, photo: JSONObject? = null): String {
+    fun renderView(profile: JSONObject, groupId: String, photo: JSONObject? = null, names: Set<String>? = null): String {
         val c = Json.copy(profile)
         for (list in LISTS.keys) {
             val visible = Json.objects(c.optJSONArray(list)).filter { e -> Json.strings(e.optJSONArray("g")).contains(groupId) }
             for (e in visible) e.remove("g")
             if (visible.isNotEmpty()) c.put(list, Json.array(visible)) else c.remove(list)
+        }
+        if (names != null) {
+            val n = c.optJSONObject("n") ?: JSONObject()
+            val kept = JSONObject()
+            for (f in NAME_FIELDS) if (f in names && n.has(f)) kept.put(f, n.get(f))
+            val types = NAME_TYPES.filter { t -> nameParts(t).any { it in names } }.toSet()
+            val vf = Json.objects(n.optJSONArray("vf")).filter { v ->
+                try {
+                    JSONObject(v.optString("st")).optString("t") in types
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (vf.isNotEmpty()) kept.put("vf", Json.array(vf))
+            c.put("n", kept)
         }
         val view = JSONObject().put("c", c).put("v", VIEW_FORMAT)
         if (photo != null) view.put("ph", photo)

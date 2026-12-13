@@ -13,10 +13,11 @@ def verify_webhook(secret: str, body: bytes, signature: str | None, max_age: tim
 
     The call carries no data: pull when it comes.
     """
-    if not signature:
+    if not signature or not isinstance(signature, str):
         return False
-    expected = hmac_sha256(secret.encode("utf-8"), body).hex()
-    if not hmac.compare_digest(expected, signature.strip().lower()):
+    expected = hmac_sha256(secret.encode("utf-8"), body).hex().encode("ascii")
+    # compared as bytes: compare_digest raises TypeError on str with non-ASCII characters
+    if not hmac.compare_digest(expected, signature.strip().lower().encode("utf-8", "replace")):
         return False
     try:
         at = datetime.fromisoformat(json.loads(body)["at"].replace("Z", "+00:00"))

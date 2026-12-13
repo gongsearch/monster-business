@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import unicodedata
@@ -48,11 +49,23 @@ def unb64url(text: str) -> bytes:
 
 
 def to_json(value) -> bytes:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _finite(text: str) -> float:
+    v = float(text)
+    if not math.isfinite(v):
+        raise ValueError("a number out of range: " + text[:20])
+    return v
+
+
+def _no_constant(name: str):
+    raise ValueError("not JSON: " + name)
 
 
 def from_json(data: bytes):
-    return json.loads(data.decode("utf-8"))
+    """JSON as the other clients read it: numbers out of range (1e400) and NaN/Infinity are refused, not infinite."""
+    return json.loads(data.decode("utf-8"), parse_float=_finite, parse_constant=_no_constant)
 
 
 # ---------------------------------------------------------------------- primitives (§2.2)
@@ -246,9 +259,11 @@ def vf_hash(t: str, salt: str, key: str) -> str:
     return b64(hashlib.sha256(("monster-vf-v1\n" + t + "\n" + salt + "\n" + key).encode("utf-8")).digest())
 
 
-def attestation_level(t: str, value, key_bundle: bytes) -> int:
-    """The highest level of the value's valid attestations of type t (0: none, and always 0 for phones)."""
-    if t == "phone" or not isinstance(value, dict):
+def attestation_level(t: str, value, key_bundle: bytes, user_id: str) -> int:
+    """The highest level of the value's valid attestations of type t for the account user_id (0: none, always 0 for
+    phones). Only statements of version 2 count, and only if they name that account (u): a value copied with its mark
+    from someone else's card proves nothing (§6)."""
+    if t == "phone" or not isinstance(value, dict) or not isinstance(user_id, str):
         return 0
     key = match_key(t, value)
     vf = value.get("vf")
@@ -259,15 +274,18 @@ def attestation_level(t: str, value, key_bundle: bytes) -> int:
         if not isinstance(a, dict) or not all(isinstance(a.get(k), str) for k in ("st", "sg", "s")):
             continue
         try:
-            st = json.loads(a["st"])
-            if not isinstance(st, dict) or st.get("v") != 1 or st.get("t") != t or not isinstance(st.get("h"), str):
+            st = from_json(a["st"].encode("utf-8"))
+            if not isinstance(st, dict) or st.get("v") != 2 or isinstance(st.get("v"), bool) or st.get("t") != t:
+                continue
+            if st.get("u") != user_id or not isinstance(st.get("h"), str):
+                continue
+            level = st.get("l", 0)
+            if not isinstance(level, int) or isinstance(level, bool):
                 continue
             if vf_hash(t, a["s"], key) != st["h"]:
                 continue
             if verify(key_bundle, "monster-attestation", bytes(32), a["st"].encode("utf-8"), unb64(a["sg"])):
-                level = st.get("l", 0)
-                if isinstance(level, int):
-                    best = max(best, level)
+                best = max(best, level)
         except (ValueError, TypeError):
             continue
     return best

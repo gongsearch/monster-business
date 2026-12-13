@@ -102,11 +102,23 @@ class BusinessVectorsTest {
         // 3. Anna's card: a mail address the server attested (level 1), a phone, her name
         val salt = B64.enc(bytes(16))
         val mail = "anna.muster@example.org"
-        val st = Json.canonical(JSONObject().put("v", 1).put("t", "mail").put("h", Verify.hash("mail", salt, Verify.mailKey(mail)))
-            .put("m", "mail").put("l", 1).put("at", "2026-12-01T09:30:00Z").put("iss", "mycontact.monster"))
+        // statements of version 2 name the account whose value was checked (u)
+        fun statement(v: Int, t: String, h: String, m: String, l: Int, u: String?) = Json.canonical(JSONObject().put("v", v).put("t", t).put("h", h)
+            .put("m", m).put("l", l).put("at", "2026-12-01T09:30:00Z").put("iss", "mycontact.monster").also { if (u != null) it.put("u", u) })
+        fun signed(st: String) = B64.enc(attestation.sign("monster-attestation", ByteArray(32), st.toByteArray()))
+        val st = statement(2, "mail", Verify.hash("mail", salt, Verify.mailKey(mail)), "mail", 1, annaId)
         val sg = attestation.sign("monster-attestation", ByteArray(32), st.toByteArray())
+        // what must count as not verified: the same check as version 1 (no account), and for someone else's account
+        val stV1 = statement(1, "mail", Verify.hash("mail", salt, Verify.mailKey(mail)), "mail", 1, null)
+        val stOther = statement(2, "mail", Verify.hash("mail", salt, Verify.mailKey(mail)), "mail", 1, malloryId)
+        // Anna's name carries Mallory's eID mark (copied) and an old version-1 one: her name stays at 0
+        val nameSalt = B64.enc(bytes(16))
+        val nameHash = Verify.hash("name", nameSalt, Verify.nameKey("Anna", "Muster"))
+        val nameVf = JSONArray()
+            .put(JSONObject().put("st", statement(2, "name", nameHash, "de-eid", 2, malloryId)).put("sg", signed(statement(2, "name", nameHash, "de-eid", 2, malloryId))).put("s", nameSalt))
+            .put(JSONObject().put("st", statement(1, "name", nameHash, "de-eid", 2, null)).put("sg", signed(statement(1, "name", nameHash, "de-eid", 2, null))).put("s", nameSalt))
         val card = JSONObject()
-            .put("n", JSONObject().put("g", "Anna").put("f", "Muster"))
+            .put("n", JSONObject().put("g", "Anna").put("f", "Muster").put("vf", nameVf))
             .put("m", JSONArray().put(JSONObject().put("id", "m1").put("t", "Work").put("a", mail)
                 .put("vf", JSONArray().put(JSONObject().put("st", st).put("sg", B64.enc(sg)).put("s", salt)))))
             .put("p", JSONArray().put(JSONObject().put("id", "p1").put("t", "Mobile").put("n", "+49 151 23456789")))
@@ -164,7 +176,7 @@ class BusinessVectorsTest {
         val verifyKey = JSONObject().put("bundle", B64.enc(attestation.bundle().encoded())).put("fp", B64.enc(attestation.bundle().fingerprint()))
 
         val o = JSONObject()
-        o.put("about", "Test vectors of monster-business/PROTOCOL.md, version 1. All keys are random and belong to nobody. " +
+        o.put("about", "Test vectors of monster-business/PROTOCOL.md, version 1.1 (attestation statements of version 2). All keys are random and belong to nobody. " +
             "Binary values: base64 (standard, with padding) unless the name ends in Hex or Url (base64url without padding).")
         o.put("by", "monster-business " + MonsterBusiness.VERSION)
         o.put("ids", JSONObject().put("company", companyId).put("anna", annaId).put("ben", benId).put("mallory", malloryId))
@@ -189,6 +201,14 @@ class BusinessVectorsTest {
             .put("data", B64.enc(viewBlob)).put("plaintext", Json.canonical(view)))
         o.put("attestation", JSONObject().put("key", verifyKey).put("type", "mail").put("value", mail).put("matchKey", Verify.mailKey(mail))
             .put("st", st).put("sg", B64.enc(sg)).put("s", salt).put("h", Verify.hash("mail", salt, Verify.mailKey(mail)))
+            .put("user", annaId).put("level", 1)
+            .put("notAccepted", JSONArray()
+                .put(JSONObject().put("st", st).put("sg", B64.enc(sg)).put("s", salt).put("user", malloryId)
+                    .put("why", "a valid statement about Anna, on Mallory's card: u is not the account: level 0"))
+                .put(JSONObject().put("st", stOther).put("sg", signed(stOther)).put("s", salt).put("user", annaId)
+                    .put("why", "a valid statement about Mallory's account, copied onto Anna's card: level 0"))
+                .put(JSONObject().put("st", stV1).put("sg", signed(stV1)).put("s", salt).put("user", annaId)
+                    .put("why", "version 1 (no account in it): no longer accepted: level 0")))
             .put("norm", JSONArray()
                 .put(JSONArray().put("Müllerstr. 5").put(Verify.norm("Müllerstr. 5")))
                 .put(JSONArray().put("Ｓｃｈöne Grüße").put(Verify.norm("Ｓｃｈöne Grüße")))
@@ -303,6 +323,17 @@ class BusinessVectorsTest {
         assertEquals(a.getString("h"), Verify.hash(a.getString("type"), a.getString("s"), a.getString("matchKey")))
         assertEquals(a.getString("h"), JSONObject(a.getString("st")).getString("h"))
         assertTrue(attKey.verify("monster-attestation", ByteArray(32), a.getString("st").toByteArray(), B64.dec(a.getString("sg"))))
+        val st = JSONObject(a.getString("st"))
+        assertEquals(2, st.getInt("v"))
+        assertEquals(a.getString("user"), st.getString("u"))
+        val keyJson = a.getJSONObject("key").toString().toByteArray()
+        val pinned = Attestations({ keyJson }, listOf(a.getJSONObject("key").getString("fp")))
+        fun entry(x: JSONObject) = JSONObject().put("a", a.getString("value"))
+            .put("vf", JSONArray().put(JSONObject().put("st", x.getString("st")).put("sg", x.getString("sg")).put("s", x.getString("s"))))
+        assertEquals(a.getInt("level"), pinned.level("mail", entry(a), a.getString("user")))
+        for (x in Json.objects(a.getJSONArray("notAccepted"))) assertEquals(x.getString("why"), 0, pinned.level("mail", entry(x), x.getString("user")))
+        // a key that is not pinned: nothing is verified, even with the fingerprint the same answer gives
+        assertEquals(0, Attestations({ keyJson }, listOf(Attestations.PRODUCTION_FP)).level("mail", entry(a), a.getString("user")))
         val norms = a.getJSONArray("norm")
         for (n in (0 until norms.length()).map { norms.getJSONArray(it) }) assertEquals(n.getString(1), Verify.norm(n.getString(0)))
         val cn = v.getJSONObject("consentName")
@@ -330,7 +361,8 @@ class BusinessVectorsTest {
     /** One pull of the library against a stand-in server with the scenario's state. */
     private fun checkScenario(s: JSONObject, ids: JSONObject) {
         val server = Stand(s.getJSONObject("server"))
-        val pull = MonsterBusiness.login(s.getString("apiKey"), server) { server.get(it) }.use { it.pull() }.toJson()
+        val pin = listOf(s.getJSONObject("server").getJSONObject("verifyKey").getString("fp"))
+        val pull = MonsterBusiness.login(s.getString("apiKey"), server, pin) { server.get(it) }.use { it.pull() }.toJson()
         val e = s.getJSONObject("expect")
         val want = e.getJSONObject("pull")
         assertEquals(Json.canonical(want.getJSONArray("customers")), Json.canonical(pull.getJSONArray("customers")))
@@ -385,7 +417,7 @@ class BusinessVectorsTest {
 
         override fun post(path: String, body: JSONObject): JSONObject = when (path) {
             "/api/b/v1/login" -> login
-            "/api/logout" -> JSONObject()
+            "/api/account/logout" -> JSONObject()
             "/api/v2/account/data" -> accountData
             "/api/v2/list/get" -> JSONObject().put("data", listData).put("version", listVersion).put("inbox", JSONArray(inbox))
             "/api/v2/list/put" -> if (body.getLong("version") != listVersion) {

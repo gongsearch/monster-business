@@ -558,19 +558,21 @@ object Sharing {
         val list = Lists.load(c)
         val entry = recipient?.let { outgoing(list, it) } ?: throw refuse(404, "connection_not_found")
         if (recipient == teamAccount(c)) throw refuse(409, "team_required")
+        var told = true
         if (entry.optString("t") == "business") {
             // a company is told, and confirms it into my log (§7.14); its terms oblige it to delete the data
             try {
                 Lists.post(c, list, recipient!!, JSONObject().put("type", "removed").put("m", entry.opt("m")))
             } catch (e: Exception) {
                 Log.w(TAG, "The company could not be told", e)
+                told = false // the user is told instead (security review B31)
             }
         }
         c.v2("mailboxes/revoke", JSONObject().put("id", entry.opt("m")))
         Lists.update(c) { l -> Lists.remove(l, "out", "r", recipient) }
         consent(c, list, c.userId, recipient!!, "revoked", null, nameOf(entry.opt("n")))
         Store.loadGroups(c).firstOrNull { it.record.optString("u") == s(entry.opt("g")) }?.let { rotate(c, it) }
-        return JSONObject().put("ok", true)
+        return JSONObject().put("ok", true).also { if (!told) it.put("noticeFailed", true) }
     }
 
     fun leave(c: Ctx, body: JSONObject): JSONObject {

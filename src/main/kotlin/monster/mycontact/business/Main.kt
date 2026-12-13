@@ -3,6 +3,7 @@ package monster.mycontact.business
 import monster.mycontact.android.e2e.ListMarks
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.system.exitProcess
 
@@ -10,10 +11,11 @@ import kotlin.system.exitProcess
  * The command line:
  *
  *     MONSTER_API_KEY=mcm_… java -jar monster-business.jar pull [--out customers.json] [--state DIR]
- *     MONSTER_API_KEY=mcm_… MONSTER_BRIDGE_TOKEN=… java -jar monster-business.jar serve [--port 8080] [--host 0.0.0.0] [--state DIR]
+ *     MONSTER_API_KEY=mcm_… MONSTER_BRIDGE_TOKEN=… java -jar monster-business.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]
  *
  * `pull` prints {at, customers, removed} as JSON (the same as the Python package and tools/monster-business in the web
- * repository). `serve` runs the bridge (Bridge, the Docker image). MONSTER_URL selects another server (development).
+ * repository). `serve` runs the bridge (Bridge, the Docker image); it listens on --host, else $MONSTER_BRIDGE_HOST, else
+ * 127.0.0.1 (the Docker image sets 0.0.0.0). MONSTER_URL selects another server (development).
  * The state directory keeps the list's rollback mark (and the bridge's removal log); default $MONSTER_STATE_DIR or
  * ~/.local/state/monster-business.
  */
@@ -31,15 +33,30 @@ object Main {
             if (command == "serve") {
                 val token = System.getenv("MONSTER_BRIDGE_TOKEN") ?: ""
                 val port = (option("--port") ?: System.getenv("PORT") ?: "8080").toInt()
-                val host = option("--host") ?: "0.0.0.0"
+                val host = option("--host") ?: System.getenv("MONSTER_BRIDGE_HOST")?.takeIf { it.isNotBlank() } ?: "127.0.0.1"
                 Bridge(key!!.trim(), server, token, state).start(host, port)
                 System.err.println("monster-business bridge ${MonsterBusiness.VERSION} on $host:$port")
                 return
             }
             val out = option("--out")
             MonsterBusiness.login(key!!, server).use { monster ->
-                val text = monster.pull().toJson().toString(2) + "\n"
-                if (out == null) print(text) else write(File(out), text)
+                // the removals are confirmed only once the result is written out (PROTOCOL.md §7)
+                val pull = monster.pull(false)
+                val text = pull.toJson().toString(2) + "\n"
+                if (out == null) {
+                    print(text)
+                    System.out.flush()
+                    if (System.out.checkError()) throw java.io.IOException("the result could not be written")
+                } else {
+                    write(File(out), text)
+                }
+                if (pull.removed.isNotEmpty()) {
+                    try {
+                        monster.confirmRemovals(pull.removed)
+                    } catch (e: Exception) {
+                        System.err.println("monster-business: removals not confirmed yet, they come again with the next pull: " + (e.message ?: e.toString()))
+                    }
+                }
             }
         } catch (e: Exception) {
             System.err.println("monster-business: " + (e.message ?: e.toString()))
@@ -56,12 +73,12 @@ object Main {
         } catch (_: UnsupportedOperationException) {
             Files.createFile(path)
         }
-        Files.writeString(path, text)
+        Files.writeString(path, text, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.SYNC)
     }
 
     private fun usage(): Nothing {
         System.err.println("usage: MONSTER_API_KEY=mcm_… java -jar monster-business.jar pull [--out file.json] [--state DIR]")
-        System.err.println("       MONSTER_API_KEY=mcm_… MONSTER_BRIDGE_TOKEN=… java -jar monster-business.jar serve [--port 8080] [--host 0.0.0.0] [--state DIR]")
+        System.err.println("       MONSTER_API_KEY=mcm_… MONSTER_BRIDGE_TOKEN=… java -jar monster-business.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]")
         exitProcess(2)
     }
 }

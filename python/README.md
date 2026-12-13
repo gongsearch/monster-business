@@ -40,9 +40,16 @@ with MonsterBusiness.login(os.environ["MONSTER_API_KEY"], marks=FileMarks("/var/
 ```
 
 **What to know:**
-- **Removals are reported once:** a pull confirms them to the customer. Store them before you act on them.
+- **Removals:** a pull returns every removal not confirmed yet and confirms them to the customers at its end, after
+  the customers were read; an error before that leaves them for the next pull. One that cannot be confirmed now comes
+  again with the next pull, so handle them idempotently. To lose none even if your program stops right after the pull,
+  use `pull(confirm=False)`, store `pull.removed`, then call `monster.confirm_removed(pull.removed)` (the command line
+  does this after writing its output).
 - **Credit:** while your prepaid credit is overdrawn, a pull raises `ApiError` with `error == "credit_low"` (status
   402).
+- **Verified levels:** `verified` counts only attestations the server signed for that customer's own account
+  (statements of version 2), checked against the attestation key built into the package. For a key rotation, pass
+  `attestation_keys=[…]` to `login` or set `MONSTER_ATTESTATION_FP` (comma-separated fingerprints).
 - **Threads:** one `MonsterBusiness` per thread, or a lock around it.
 - **Keep the API key secret:** whoever has it can read all your customers' data.
 
@@ -62,4 +69,6 @@ python3 -m unittest discover -s tests       # with the package installed, or PYT
 ```
 
 The tests run the package against the test vectors in `../vectors`, the same ones the Java library passes. They also
-cover key changes of customers and refusing an older list.
+cover key changes of customers and refusing an older list; `tests/test_hardening.py` feeds hostile and broken input
+(mailbox keys of the wrong shape or signer, numbers out of range, failing routes) that must neither stop a pull nor lose
+a removal.
