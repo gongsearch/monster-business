@@ -8,19 +8,19 @@ decrypted here, never on our server. Treat the key like a password.
 
 ## Build
 
-Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.1.0'`):
+Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.2.0'`):
 
 ```xml
 <dependency>
   <groupId>monster.mycontact</groupId>
   <artifactId>monster-business</artifactId>
-  <version>1.1.0</version>
+  <version>1.2.0</version>
 </dependency>
 ```
 
 From the sources:
 
-    ./gradlew build      # tests, build/libs/monster-business-1.1.0.jar, and -all.jar: the command line with everything in it
+    ./gradlew build      # tests, build/libs/monster-business-1.2.0.jar, and -all.jar: the command line with everything in it
 
 ## Use from Java
 
@@ -53,9 +53,16 @@ that does not open) is listed with `contact` null; the others are not affected.
 checked against the attestation key built into the library. For a key rotation: `login(key, server, attestationKeys)`
 or `MONSTER_ATTESTATION_FP` (comma-separated fingerprints).
 
+**Individual mail addresses (1.2.0):** a customer with a mail domain of their own can give your company its own address
+there (e.g. `beispiel-gmbh.k7q2m9ab@example.org`). The library fills it into the card from the customer's signed mailbox
+key: the entry in `m` carries `al: 1` and the address in `a`, as any other entry. Its field counts as verified 1 when the
+customer proved the domain (attestation `maildomain`, valid for a year). Store it like any address; it reaches the
+customer, and if the customer gives you a new one, the next pull has it. An aliased entry whose address is not there
+yet is left out of the card.
+
 ## Command line
 
-    MONSTER_API_KEY=mcm_… java -jar monster-business-1.1.0-all.jar pull [--out customers.json] [--state DIR]
+    MONSTER_API_KEY=mcm_… java -jar monster-business-1.2.0-all.jar pull [--out customers.json] [--state DIR]
 
 prints `{at, customers, removed}` as JSON, the same as the Python package; the removals are confirmed after the output
 is written. `--state` is where the list's rollback mark is kept: the client notices if the server ever
@@ -70,12 +77,12 @@ plain JSON on the company's own network. The data never reach mycontact.monster 
     #   MONSTER_API_KEY=mcm_…
     #   MONSTER_BRIDGE_TOKEN=<at least 32 random characters>
     docker run -d --name monster-bridge -p 127.0.0.1:8080:8080 -v monster-bridge:/data \
-      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.1.0
+      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.2.0
 
 The key and token go in a file, not on the command line, where they would end up in your shell history and in the
 process list.
 
-The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.1.0`).
+The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.2.0`).
 
 Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`:
 
@@ -96,7 +103,7 @@ Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`
   overdrawn.
 - **No TLS of its own:** run it on a private network or behind your reverse proxy, never reachable from the internet.
 - **Your webhook** (§9 of PROTOCOL.md) goes to your own system, which then calls `POST /pull`.
-- **Without Docker:** `java -jar monster-business-1.1.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
+- **Without Docker:** `java -jar monster-business-1.2.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
   same. It listens on 127.0.0.1 unless `--host` or `MONSTER_BRIDGE_HOST` says otherwise (the image sets 0.0.0.0 inside
   its container). The state directory is created readable by you only (700).
 
@@ -125,7 +132,9 @@ above, or build a client of their own from `PROTOCOL.md`:
 `PROTOCOL.md` describes every step a company client does, byte by byte, and `vectors/` holds test vectors to check an
 implementation against: `vectors/check_vectors.py` is an independent check in Python written from that document alone
 (`python3 vectors/check_vectors.py`, needs pyca/cryptography 46+). The library's own test (`BusinessVectorsTest`) runs a
-whole pull against the same vectors; `MONSTER_WRITE_VECTORS=1 ./gradlew test` writes new ones.
+whole pull against the same vectors; `MONSTER_WRITE_VECTORS=1 ./gradlew test` writes new ones. The alias derivation
+vectors of the service (`dev/alias-vectors.json` in the API repository) are not needed here: a company client never
+computes addresses, it only reads the one the customer gave it.
 
 ## License
 

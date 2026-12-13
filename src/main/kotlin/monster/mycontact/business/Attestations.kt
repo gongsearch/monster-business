@@ -6,16 +6,25 @@ import monster.mycontact.android.e2e.Verify
 import monster.mycontact.crypto.Identity
 import org.json.JSONObject
 import java.net.URI
+import java.time.Duration
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.util.Locale
 
 /**
  * Checks the attestations on a customer's entries (PROTOCOL.md §6), stricter than the app's Verify.marks:
  * - the attestation key must be one of the pinned fingerprints, not just match the fingerprint the same answer gives;
  * - only version-2 statements count, and only for the account they name (`u`): a value copied with its mark from
- *   someone else's card proves nothing.
+ *   someone else's card proves nothing;
+ * - a mail address also counts as level 1 through a `maildomain` attestation (an individual address at the customer's
+ *   own catch-all domain, alias-mail-draft §3): its match key is the domain, and it holds for 366 days after `at`.
+ *   The app's Verify knows no `maildomain` yet, so its match key is computed here ([domainKey]).
  *
  * @param accepted the accepted key fingerprints (base64 of SHA-256 of the bundle)
+ * @param clock the time a `maildomain` attestation's age is counted against (the test vectors fix it)
  */
-internal class Attestations(private val fetch: (String) -> ByteArray, private val accepted: List<String>) {
+internal class Attestations(private val fetch: (String) -> ByteArray, private val accepted: List<String>,
+                            private val clock: () -> Instant = Instant::now) {
     @Volatile private var key: Identity.PublicBundle? = null
     private val checked = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
@@ -32,7 +41,8 @@ internal class Attestations(private val fetch: (String) -> ByteArray, private va
     /** The highest level of the entry's valid attestations of [type] for the account [userId] (0 if none). */
     fun level(type: String, entry: JSONObject?, userId: String): Int {
         if (entry == null || type == "phone") return 0
-        val match = Verify.keyOf(type, entry) ?: return 0
+        // the statement types that count for a field of this type: a mail address also through its domain
+        val types = if (type == "mail") listOf("mail", MAILDOMAIN) else listOf(type)
         var best = 0
         for (a in Json.objects(entry.optJSONArray("vf")).take(MAX_VF)) {
             val text = Json.str(a, "st") ?: continue
@@ -43,9 +53,15 @@ internal class Attestations(private val fetch: (String) -> ByteArray, private va
             } catch (_: Exception) {
                 continue
             }
-            if (st.opt("v") != 2 || Json.str(st, "t") != type || Json.str(st, "u") != userId) continue
-            val level = st.opt("l") as? Int ?: continue
-            if (Verify.hash(type, salt, match) != Json.str(st, "h")) continue
+            val t = Json.str(st, "t") ?: continue
+            if (st.opt("v") != 2 || t !in types || Json.str(st, "u") != userId) continue
+            var level = st.opt("l") as? Int ?: continue
+            val match = (if (t == MAILDOMAIN) domainKey(Json.str(entry, "a")) else Verify.keyOf(t, entry)) ?: continue
+            if (Verify.hash(t, salt, match) != Json.str(st, "h")) continue
+            if (t == MAILDOMAIN) {
+                if (!fresh(Json.str(st, "at"))) continue
+                level = minOf(level, 1)
+            }
             val bundle = try {
                 key()
             } catch (_: Exception) {
@@ -63,9 +79,31 @@ internal class Attestations(private val fetch: (String) -> ByteArray, private va
         return best
     }
 
+    /** A `maildomain` attestation holds while its `at` is less than 366 days ago. */
+    private fun fresh(at: String?): Boolean {
+        val time = at?.let {
+            try {
+                OffsetDateTime.parse(it).toInstant()
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return false
+        return Duration.between(time, clock()) < MAILDOMAIN_VALID
+    }
+
     companion object {
         private const val CONTEXT = "monster-attestation"
         private const val MAX_VF = 5
+        const val MAILDOMAIN = "maildomain"
+        private val MAILDOMAIN_VALID: Duration = Duration.ofDays(366)
+
+        /** The match key of type `maildomain` of a mail address: the part after the last "@", trimmed, lower case. */
+        fun domainKey(address: String?): String? {
+            val a = address ?: return null
+            val at = a.lastIndexOf('@')
+            if (at < 0) return null
+            return a.substring(at + 1).trim().lowercase(Locale.ROOT).takeIf { it.isNotEmpty() }
+        }
 
         /** The attestation key of mycontact.monster (production). */
         const val PRODUCTION_FP = "pV6+dYqHCycn1iQMg/Rpuh7qI99mH0+RZtk2x3jijro="

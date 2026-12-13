@@ -37,6 +37,16 @@ object Sharing {
     private fun payload(record: JSONObject) =
         JSONObject().put("k", record.getString("k")).put("kv", record.optInt("kv", 1)).put("p", record.getString("p")).put("g", record.getString("u"))
 
+    /**
+     * The key a recipient's mailbox holds: the group's, with the recipient's own mail addresses (pa, individual
+     * addresses, docs/alias-mail-draft.md §3). plan.store(list) records it on the list entry afterwards.
+     */
+    private fun keyFor(plan: Alias.Plan, record: JSONObject, entry: JSONObject, mailbox: String): JSONObject {
+        val key = payload(record)
+        plan.pa(entry, record.getString("u"), mailbox)?.let { key.put("pa", it) }
+        return key
+    }
+
     private fun viewVersion(c: Ctx, viewId: String): Long =
         c.v2("views/read", JSONObject().put("ids", JSONArray().put(viewId))).optJSONObject("views")?.optJSONObject(viewId)?.optLong("version", 0) ?: 0
 
@@ -52,14 +62,14 @@ object Sharing {
         return mailbox
     }
 
-    private fun rewrap(c: Ctx, other: String, mailbox: String, recipient: Identity.PublicBundle, key: JSONObject): JSONObject {
+    internal fun rewrap(c: Ctx, other: String, mailbox: String, recipient: Identity.PublicBundle, key: JSONObject): JSONObject {
         val wrapped = Box.sealSigned(c.keys.identity, recipient, "mailbox:$mailbox", Lists.json(key))
         return c.v2("mailboxes/rewrap", JSONObject().put("id", mailbox).put("with", other).put("wrappedKey", B64.enc(wrapped))
             .put("keyVersion", key.optInt("kv", 1)).put("viewVersion", viewVersion(c, key.getString("p"))))
     }
 
     /** Pushes to the recipients of these mailboxes; entries carry m (mailbox) and r (recipient). */
-    private fun notify(c: Ctx, record: JSONObject, entries: List<JSONObject>) {
+    internal fun notify(c: Ctx, record: JSONObject, entries: List<JSONObject>) {
         if (entries.isEmpty()) return
         c.v2("views/notify", JSONObject().put("id", record.getString("p"))
             .put("mailboxes", Json.array(entries.map { s(it.opt("m")) })).put("recipients", Json.array(entries.map { s(it.opt("r")) })))
@@ -330,14 +340,20 @@ object Sharing {
     /** I share one of my groups with someone: mailbox, my list, their inbox, my log. */
     fun shareWith(c: Ctx, recipient: String, record: JSONObject, recipientName: Any?, dr: JSONObject? = null): String {
         var mailbox: String? = null
+        val plan = Alias.plan(c)
         Lists.update(c) { list ->
-            if (mailbox == null) mailbox = createMailbox(c, recipient, Lists.bundleOf(c, list, recipient), payload(record))
+            val entry = JSONObject().put("r", recipient).put("g", record.getString("u")).put("t", if (dr != null) "business" else "person")
+                .put("n", orNull(recipientName)).put("c", now())
+            if (mailbox == null) {
+                val id = UUID.randomUUID().toString()
+                mailbox = createMailbox(c, recipient, Lists.bundleOf(c, list, recipient), keyFor(plan, record, entry, id), id)
+            }
             if (Lists.find(list, "out", "m", mailbox) == null) {
-                val entry = JSONObject().put("m", mailbox).put("r", recipient).put("g", record.getString("u")).put("t", if (dr != null) "business" else "person")
-                    .put("n", orNull(recipientName)).put("c", now())
+                entry.put("m", mailbox)
                 if (dr != null) entry.put("dr", Json.copy(dr)) // an answer to a company's data request (§7.14)
                 list.getJSONArray("out").put(entry)
             }
+            plan.store(list)
         }
         val list = Lists.load(c)
         val event = JSONObject().put("type", "shared").put("m", mailbox).put("o", c.userId).put("c", now())
@@ -345,6 +361,8 @@ object Sharing {
         Lists.post(c, list, recipient, event)
         consent(c, list, c.userId, recipient, "shared", record.getString("u"), recipientName)
         notify(c, record, listOf(JSONObject().put("m", mailbox).put("r", recipient)))
+        // a new recipient of an aliased entry: its prefix, generation and own address (pa)
+        if (plan.visible(record.getString("u")).isNotEmpty()) runCatching { reboxAliases(c, plan.profile) }.onFailure { Log.w(TAG, "Individual addresses are boxed later", it) }
         return mailbox!!
     }
 
@@ -370,6 +388,7 @@ object Sharing {
             if (allowed == null || upsert.optInt("keyVersion") > allowed.toInt() || !(key.opt("kv") is Number && key.getInt("kv") <= allowed.toInt())) {
                 throw SecurityException("unsigned mailbox key")
             }
+            key.remove("pa") // addresses only from the owner
             return key
         }
         // signed: from now on no unsigned key is taken for this mailbox (a server could otherwise slip in its own)
@@ -377,7 +396,10 @@ object Sharing {
         for (signer in listOf(ownerBundle, o.identity.bundle(), c.keys.identity.bundle())) {
             if (signer == null) continue
             try {
-                return Lists.parse(o.opened.verifiedBy(signer, context, o.fp))
+                val key = Lists.parse(o.opened.verifiedBy(signer, context, o.fp))
+                // the addresses given to me (pa) count only in a key the owner signed (docs/alias-mail-draft.md §3)
+                if (signer !== ownerBundle) key.remove("pa")
+                return key
             } catch (e: Exception) {
                 // try the next signer
             }
@@ -426,7 +448,7 @@ object Sharing {
                 try {
                     val opened = Lists.parse(Aead.open(B64.dec(key.getString("k")), B64.dec(view.getString("data")),
                         Tokens.viewAad(UUID.fromString(key.getString("p")), key.optInt("kv", 1))))
-                    contact = opened.optJSONObject("c")
+                    contact = Alias.merge(opened.optJSONObject("c"), key.optJSONObject("pa"))
                     photo = opened.optJSONObject("ph")
                 } catch (e: Exception) {
                     Log.w(TAG, "A view does not open", e)
@@ -489,7 +511,11 @@ object Sharing {
         val groups = Store.loadGroups(c)
         val found = groups.firstOrNull { it.record.optString("u") == s(request.opt("g")) }
         val group = if (found != null && !found.record.optBoolean("t")) found else Store.ensureDefaultGroup(c, groups)
-        val mailbox = createMailbox(c, requester, Lists.bundleOf(c, list, requester), payload(group.record))
+        val plan = Alias.plan(c)
+        val requestName = nameOf(request.opt("n"))
+        val draft = JSONObject().put("r", requester).put("g", group.record.getString("u")).put("t", "person").put("n", requestName)
+        val mailboxId = UUID.randomUUID().toString()
+        val mailbox = createMailbox(c, requester, Lists.bundleOf(c, list, requester), keyFor(plan, group.record, draft, mailboxId), mailboxId)
         var back: String? = null
         val sb = request.optJSONObject("sb")
         if (sb != null && Json.str(sb, "k") != null && Json.str(sb, "p") != null && incoming(list, requester) == null) {
@@ -498,13 +524,13 @@ object Sharing {
             if (current != null && current.optInt("keyVersion") == sb.optInt("kv", 1)) back = createMailbox(c, requester, c.keys.identity.bundle(), sb)
         }
         val created = now()
-        val requestName = nameOf(request.opt("n"))
         list = Lists.update(c) { l ->
             Lists.remove(l, "req", "r", requester)
             if (Lists.find(l, "out", "m", mailbox) == null) {
                 l.getJSONArray("out").put(JSONObject().put("m", mailbox).put("r", requester).put("g", group.record.getString("u")).put("t", "person")
                     .put("n", requestName).put("c", created))
             }
+            plan.store(l)
             if (back != null && Lists.find(l, "in", "m", back) == null) l.getJSONArray("in").put(JSONObject().put("m", back).put("o", requester).put("c", created))
         }
         Lists.post(c, list, requester, JSONObject().put("type", "shared").put("m", mailbox).put("o", c.userId).put("c", created))
@@ -516,6 +542,7 @@ object Sharing {
             Lists.post(c, list, requester, JSONObject().put("type", "out_added").put("m", back).put("r", c.userId).put("g", sb!!.opt("g")).put("n", name).put("c", created))
             consent(c, list, requester, c.userId, "shared", s(sb.opt("g")), name)
         }
+        if (plan.visible(group.record.getString("u")).isNotEmpty()) runCatching { reboxAliases(c, plan.profile) }.onFailure { Log.w(TAG, "Individual addresses are boxed later", it) }
         return JSONObject().put("state", "connected")
     }
 
@@ -540,15 +567,19 @@ object Sharing {
         if (target.record.optBoolean("t")) throw refuse(409, "team_group")
         val previous = groups.firstOrNull { it.record.optString("u") == s(entry.opt("g")) }
         if (previous != null && previous.record.optString("u") == target.record.optString("u")) return JSONObject().put("ok", true)
-        moveShare(c, list, entry, target.record)
-        Lists.update(c) { l -> outgoing(l, recipient)?.put("g", target.record.getString("u")) }
+        val plan = Alias.plan(c)
+        moveShare(c, list, entry, target.record, plan)
+        Lists.update(c) { l ->
+            outgoing(l, recipient)?.put("g", target.record.getString("u"))
+            plan.store(l)
+        }
         if (previous != null) rotate(c, previous)
         return JSONObject().put("ok", true)
     }
 
-    private fun moveShare(c: Ctx, list: JSONObject, entry: JSONObject, record: JSONObject) {
+    private fun moveShare(c: Ctx, list: JSONObject, entry: JSONObject, record: JSONObject, plan: Alias.Plan) {
         val to = Lists.bundleOf(c, list, s(entry.opt("r")))
-        rewrap(c, s(entry.opt("r")), s(entry.opt("m")), to, payload(record))
+        rewrap(c, s(entry.opt("r")), s(entry.opt("m")), to, keyFor(plan, record, entry, s(entry.opt("m"))))
         consent(c, list, c.userId, s(entry.opt("r")), "moved", record.getString("u"), nameOf(entry.opt("n")))
         notify(c, record, listOf(entry))
     }
@@ -569,7 +600,10 @@ object Sharing {
             }
         }
         c.v2("mailboxes/revoke", JSONObject().put("id", entry.opt("m")))
-        Lists.update(c) { l -> Lists.remove(l, "out", "r", recipient) }
+        Lists.update(c) { l ->
+            Alias.retire(l, outgoing(l, recipient)) // its addresses stay known as retired (list.ald)
+            Lists.remove(l, "out", "r", recipient)
+        }
         consent(c, list, c.userId, recipient!!, "revoked", null, nameOf(entry.opt("n")))
         Store.loadGroups(c).firstOrNull { it.record.optString("u") == s(entry.opt("g")) }?.let { rotate(c, it) }
         return JSONObject().put("ok", true).also { if (!told) it.put("noticeFailed", true) }
@@ -600,6 +634,7 @@ object Sharing {
         Store.storeGroup(c, group)
         val state = Store.loadProfile(c)
         Store.refreshViews(c, state.profile, state.photo, listOf(group))
+        val plan = Alias.plan(c, state.profile)
         val list = Lists.load(c)
         val gid = r.getString("u")
         val members = Lists.arr(list, "out").filter { s(it.opt("g")) == gid }
@@ -608,13 +643,14 @@ object Sharing {
         for (entry in members) {
             val b = bundles[s(entry.opt("r"))]
             if (b == null || b.changed) waiting.add(s(entry.opt("m")))
-            else rewrap(c, s(entry.opt("r")), s(entry.opt("m")), b.bundle, payload(r))
+            else rewrap(c, s(entry.opt("r")), s(entry.opt("m")), b.bundle, keyFor(plan, r, entry, s(entry.opt("m"))))
         }
         Lists.update(c) { l ->
             for (e in Lists.arr(l, "out")) {
                 if (s(e.opt("g")) != gid) continue
                 if (s(e.opt("m")) in waiting) e.put("pk", 1) else e.remove("pk")
             }
+            plan.store(l)
         }
         val t = System.currentTimeMillis()
         for (invite in Lists.arr(list, "inv")) {
@@ -640,12 +676,14 @@ object Sharing {
         val rotated = (list.optJSONObject("rtd")?.keys()?.asSequence()?.toList() ?: emptyList()).filter { found[it]?.changed == false }
         if (rotated.isEmpty()) return 0
         val groups = Store.loadGroups(c)
+        val plan = Alias.plan(c)
         for (e in Lists.arr(list, "out")) {
             val r = s(e.opt("r"))
             if (r !in rotated) continue
-            groups.firstOrNull { it.record.optString("u") == s(e.opt("g")) }?.let { rewrap(c, r, s(e.opt("m")), found[r]!!.bundle, payload(it.record)) }
+            groups.firstOrNull { it.record.optString("u") == s(e.opt("g")) }?.let { rewrap(c, r, s(e.opt("m")), found[r]!!.bundle, keyFor(plan, it.record, e, s(e.opt("m")))) }
         }
         Lists.update(c) { l ->
+            plan.store(l)
             for (id in rotated) {
                 // the key followed away from: a second successor of it later means a conflict (Lists.bundles)
                 val before = Json.str(l.getJSONObject("fps"), id)
@@ -700,16 +738,61 @@ object Sharing {
         val groups = Store.loadGroups(c)
         val bundles = Lists.bundles(c, list, waiting.map { s(it.opt("r")) })
         val done = HashSet<String>()
+        val plan = Alias.plan(c)
         for (entry in waiting) {
             val b = bundles[s(entry.opt("r"))]
             val group = groups.firstOrNull { it.record.optString("u") == s(entry.opt("g")) }
             if (b == null || b.changed || group == null) continue
-            val r = rewrap(c, s(entry.opt("r")), s(entry.opt("m")), b.bundle, payload(group.record))
+            val r = rewrap(c, s(entry.opt("r")), s(entry.opt("m")), b.bundle, keyFor(plan, group.record, entry, s(entry.opt("m"))))
             if (r.optInt("rc", -1) == 0) notify(c, group.record, listOf(entry))
             done.add(s(entry.opt("m")))
         }
-        if (done.isNotEmpty()) Lists.update(c) { l -> for (e in Lists.arr(l, "out")) if (s(e.opt("m")) in done) e.remove("pk") }
+        if (done.isNotEmpty()) Lists.update(c) { l ->
+            for (e in Lists.arr(l, "out")) if (s(e.opt("m")) in done) e.remove("pk")
+            plan.store(l)
+        }
         return done.size
+    }
+
+    /**
+     * Individual addresses (docs/alias-mail-draft.md §3): every recipient whose addresses changed (set up or renewed,
+     * a new generation, the exception, an aliased entry added, removed or moved into or out of its group, a key the
+     * recipient wrote itself) gets its mailbox key boxed again with its pa. Seen from the hash on the list entry (pah).
+     * Prefix and generation are written first (alp, alg). Public pages carry theirs in their view (Store.pageAliases).
+     * Returns how many were boxed again.
+     */
+    fun reboxAliases(c: Ctx, profile: JSONObject? = null): Int {
+        val plan = Alias.plan(c, profile)
+        var list = Lists.load(c)
+        if (plan.entries.isEmpty() && Lists.arr(list, "out").none { it.has("pah") }) return 0 // nothing to do
+        // prefix and generation first, once (first writer wins), so every device gives the same address
+        val fresh = Lists.arr(list, "out").filter { !it.has("alp") && plan.visible(s(it.opt("g"))).isNotEmpty() }
+        if (fresh.isNotEmpty()) {
+            val prefixes = fresh.associate { s(it.opt("r")) to Alias.prefixOf(it) }
+            list = Lists.update(c) { l -> plan.assignPrefixes(l, prefixes) }
+        }
+        val groups = Store.loadGroups(c)
+        val byId = groups.associateBy { it.record.optString("u") }
+        val todo = Lists.arr(list, "out").filter { e ->
+            val g = byId[s(e.opt("g"))] ?: return@filter false
+            !e.has("pk") && Alias.hash(plan.pa(e, g.record.getString("u"))) != Json.str(e, "pah")
+        }
+        var count = 0
+        if (todo.isNotEmpty()) {
+            val bundles = Lists.bundles(c, list, todo.map { s(it.opt("r")) })
+            for (e in todo) {
+                val b = bundles[s(e.opt("r"))]
+                if (b == null || b.changed) continue
+                val record = byId.getValue(s(e.opt("g"))).record
+                val r = rewrap(c, s(e.opt("r")), s(e.opt("m")), b.bundle, keyFor(plan, record, e, s(e.opt("m"))))
+                if (r.optInt("rc", -1) == 0) {
+                    notify(c, record, listOf(e))
+                    count++
+                }
+            }
+            Lists.update(c) { l -> plan.store(l) }
+        }
+        return count
     }
 
     // ------------------------------------------------------------------ hooks from the profile and groups
@@ -731,10 +814,12 @@ object Sharing {
             removeRecipient(c, JSONObject().put("recipient", s(e.opt("r"))))
         }
         val list = Lists.load(c)
-        for (entry in Lists.arr(list, "out").filter { s(it.opt("g")) == gid }) moveShare(c, list, entry, fallback.record)
+        val plan = Alias.plan(c)
+        for (entry in Lists.arr(list, "out").filter { s(it.opt("g")) == gid }) moveShare(c, list, entry, fallback.record, plan)
         val invites = Lists.arr(list, "inv").filter { s(it.opt("g")) == gid }
         Lists.update(c) { l ->
             for (e in Lists.arr(l, "out")) if (s(e.opt("g")) == gid) e.put("g", fallback.record.getString("u"))
+            plan.store(l)
             for (i in invites) Lists.remove(l, "inv", "id", i.opt("id"))
         }
         for (i in invites) c.v2("invites/delete", JSONObject().put("tokenHash", i.opt("id")))

@@ -339,7 +339,10 @@ object Lists {
             }
             "left" -> {
                 val entry = find(list, "out", "m", e.opt("m"))
-                if (entry != null && entry.optString("r") == sender) remove(list, "out", "m", e.opt("m"))
+                if (entry != null && entry.optString("r") == sender) {
+                    Alias.retire(list, entry) // its individual mail addresses stay known as retired (list.ald)
+                    remove(list, "out", "m", e.opt("m"))
+                }
             }
             "removed" -> {
                 // a customer ended the connection to me, a company (§7.14): the company portal confirms the notice
@@ -584,6 +587,7 @@ object Lists {
         for (e in arr(list, "out")) if (s(e.opt("r")) in gone) runCatching { c.v2("mailboxes/revoke", JSONObject().put("id", e.opt("m"))) }
         update(c) { l ->
             fun keep(part: String, field: String) = retain(l, part) { s(it.opt(field)) !in gone }
+            for (e in arr(l, "out")) if (s(e.opt("r")) in gone) Alias.retire(l, e)
             keep("out", "r"); keep("in", "o"); keep("req", "r"); keep("sent", "o")
             keep("dlg", "u"); keep("dlr", "r"); keep("dla", "u")
             retain(l, "pb") { it.optString("st") != "pending" || s(it.opt("by")) !in gone }

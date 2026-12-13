@@ -1,4 +1,4 @@
-# The company client protocol of mycontact.monster, version 1.1
+# The company client protocol of mycontact.monster, version 1.2
 
 This document describes everything a company's own system does to read the data its customers share with it.
 It is written for developers who build a client in a language other than Java or JavaScript, or who want to check ours.
@@ -179,7 +179,7 @@ The **context** names where the box belongs, so a box moved elsewhere doesn't op
 | Context | Contents | Signed by |
 |---|---|---|
 | `inbox:<company id>` | an inbox event (§5.3) | the customer |
-| `mailbox:<mailbox id>` | a group key `{k, kv, p}` (§8) | the customer |
+| `mailbox:<mailbox id>` | a group key `{k, kv, p, pa?}` (§8) | the customer |
 | `consent:<customer id>` | `{n: name}`, written by the company (§7) | unsigned |
 
 **Checking a signed box:**
@@ -376,8 +376,18 @@ mail address it sent a code to, or a name read from an ID card. They sit on the 
    bytes as the recipient fingerprint.
 
 The entry's **level** is the highest `st.l` of its valid attestations (0 if none):
-- 1: a mail address confirmed by code;
+- 1: a mail address confirmed by code, or an address at a mail domain the customer proved (`maildomain`, below);
 - 2: data read from a German ID card (eID), or a company name from the EU VAT register (VIES).
+
+**Mail domains (`maildomain`).** A customer who owns a mail domain with a catch-all mailbox can give each company its
+own address there (§8, individual mail addresses). The server attests the domain once:
+`{at, h, iss, l: 1, m: "catchall", t: "maildomain", u, v: 2}`, meaning "every address at this domain reaches account
+`u`". For a **mail** field, an attestation of type `maildomain` on the entry counts too. Check it as above, with these
+differences:
+- step 1 takes `st.t = "maildomain"` (for a mail field), and the hash of step 3 uses `t = "maildomain"`;
+- its match key is the domain: the part of `a` after the last `@`, trimmed, in lower case (none without an `@`);
+- it holds only while `at` (ISO 8601) is **less than 366 days** before now: the customer renews it every year;
+- it counts as level 1.
 
 A changed value no longer matches, so its mark disappears by itself.
 
@@ -390,6 +400,7 @@ A changed value no longer matches, so its mark disappears by itself.
 | `birthday` | `e[]` entry `{t: "Birthday", d}` | `d` when it is `YYYY-MM-DD` |
 | `address` | `a[]` entry `{s, pc, c}` | `N(s) + "\|" + N(pc) + "\|" + N(c)` (needs `s` and `c`) |
 | `company` | `n` `{c}` | `N(c)` |
+| `maildomain` | `m[]` entry `{a}` | the part of `a` after the last `@`, trimmed and in lower case |
 | `phone` | | none yet: level 0 |
 
 **`N(x)`**, applied in this order:
@@ -436,8 +447,10 @@ keeping them.
    - Open `wrappedKey` as a box with context `mailbox:<m>`.
    - It must be **signed by the customer** (`o`, pinned key, §5.4): not by one of your own identities, and never
      unsigned, even for a mailbox in the list's `mig` (that exception is for the apps only).
-   - Its plaintext is `{k: group key (base64, 32 bytes), kv: key version (integer, default 1), p: view id (UUID)}`.
-     Check this shape.
+   - Its plaintext is `{k: group key (base64, 32 bytes), kv: key version (integer, default 1), p: view id (UUID),
+     pa?: object}`. Check this shape (`pa`, if there, must be an object).
+   - `pa` holds the customer's own mail addresses for **you**: `{"<entry id>": {a: address, vf: [attestations]}}`
+     (individual mail addresses, step 4).
    - Refuse unsigned mailbox keys.
    - **One customer at a time:** a key or view that fails a check makes only that customer unavailable (`contact` null).
      It must not stop the pull. Treat a JSON number out of range (`1e400`) as an error, never as infinity.
@@ -445,6 +458,15 @@ keeping them.
    - Use a view only if its `keyVersion` equals `kv`.
    - Open it with `Aead.open(k, data, aad = view id as 16 bytes (UUID, big-endian) ‖ kv as 4 bytes big-endian)`.
    - The result is `{c: card, v: 1, ph?: photo}`. The card is the customer's contact as they share it with you.
+   - **Individual mail addresses:** a view is shared by a group of recipients, so a mail entry whose address differs
+     per recipient comes as `{id, t, al: 1}`, without `a` and `vf`. For each entry of `m` whose `al` is the number 1:
+     - if `pa` of this customer's mailbox key has an object for the entry's `id` with a non-empty string `a`, set the
+       entry's `a` to it and its `vf` to that object's `vf` (at most 5 `{st, sg, s}`; no `vf` if it has none). Keep
+       `al: 1`: it tells you the address is the customer's own for you;
+     - otherwise **leave the entry out** of `m` (an older or not yet updated customer client): never show it without
+       an address.
+     Leave every other entry as it is, whatever `pa` says about it. The address is usually at the customer's own
+     domain, with a `maildomain` attestation (§6).
 5. **Fields:** for each field of `dr.f`, find its entry in the card:
    - `"n"` is the name object;
    - any other value is the `id` of an entry in `m`, `p`, `a` or `e`;
@@ -456,7 +478,7 @@ keeping them.
 | Field | Contents |
 |---|---|
 | `n` | `{g given name, f family name, m middle, p prefix, s suffix, c company, vf}` |
-| `m` | `[{id, t, a mail address, vf}]` |
+| `m` | `[{id, t, a mail address, vf, al?}]` (`al: 1`: an individual address, filled in from `pa`, step 4) |
 | `p` | `[{id, t, n number}]` |
 | `a` | `[{id, t, s street, pc postal code, c city, r region, co country, po, ge, vf}]` |
 | `e` | `[{id, t: "Birthday", d: date, vf}]` |
@@ -533,17 +555,23 @@ These are also open to API keys, but not used by the pull:
 | `inboxEvent` | opening a signed box: sender fingerprint, signature frame, plaintext |
 | `mailboxKey`, `view` | the group key and the card, the view's AAD |
 | `attestation` | key, statement (version 2, `user` = its `u`, `level`), hash, signature, a few `N()` cases; `notAccepted`: a statement checked for another account (`user`), one about someone else copied over, and one of version 1, all level 0 |
+| `attestation.maildomain` | a `maildomain` attestation for an address (`value`, `matchKey`, `user`), level 1 at `now`; `notAccepted`: one older than 366 days, one about another account, one on an address at another domain, all level 0; `matchKeys`: addresses and their domain keys (`null`: none) |
 | `consentName` | an unsigned box. The recipient's seed is given, so you can open your own. |
 | `webhook` | a signature |
 | `negative` | a forged event (signed by someone else), a box under the wrong context, a view under the wrong key version, a changed webhook body: all must fail |
 | `scenario` | a whole pull, described below |
 
 **The scenario:** the server's state before the pull is in `scenario.server`; what must come out is in
-`scenario.expect`.
+`scenario.expect`. `scenario.now` is the time to count attestation ages against (§6, `maildomain`).
 - **The inbox:** a forged event, Anna's answer to a data request, the same answer replayed, and Ben leaving.
 - **Expected:**
   - Anna is a customer, with her mail address at level 1 and her name at level 0 (it carries Mallory's eID mark and an
     old version-1 mark);
+  - four customers who shared before, each with an aliased mail entry `m1` (`{id, t, al: 1}` in the view):
+    - Clara: `pa` fills in her address with a `maildomain` attestation: level 1;
+    - Dora: the same, but the attestation is older than 366 days: level 0 (the address is still shown);
+    - Emil: the attestation names Mallory's account: level 0;
+    - Fritz: no `pa` in his mailbox key: `m1` is left out of his card (its field is level 0), his other mail entry stays;
   - the vectors' attestation key stands in for the pinned one;
   - Ben is reported as removed, and his notice is confirmed;
   - all four inbox entries are applied;
@@ -569,7 +597,9 @@ The events carry `t` in the year 2100, so the vectors never become too old.
 - **One customer at a time:** a broken or hostile entry makes that customer unavailable, it never stops the pull.
 - **Views:** they open only under the view id and key version they belong to.
 - **Attestations:** checked against the **pinned** attestation key; only statements of version 2 naming the customer's
-  own account (`u`) count.
+  own account (`u`) count; `maildomain` only for a year after `at`.
+- **Individual addresses:** taken only from `pa` of the customer-signed mailbox key; an aliased entry without one is
+  left out.
 - **Keys and data:**
   - the API key, AK and the identity seed stay in memory or in a secret store, never in logs;
   - decrypted customer data are personal data under the GDPR in your systems;
@@ -594,6 +624,13 @@ The events carry `t` in the year 2100, so the vectors never become too old.
       and writes it without following links;
     - `verify_webhook` returns False on a malformed header;
     - logout goes to `/api/account/logout`.
+- **Version 1.2 (2026-12-13):** individual mail addresses. A customer's mailbox key may carry
+  `pa = {"<entry id>": {a, vf}}`, the customer's own address for this company; the view then holds that mail entry as
+  `{id, t, al: 1}`. Clients fill it in from `pa`, or leave it out without one (§8 step 4). New attestation type
+  `maildomain` (method `catchall`, level 1): for a mail field, the match key is the address's domain, and it holds for
+  366 days after `at` (§6). Clients that ignore both keep working: they show the aliased entry without an address (or
+  not at all) and count it as 0. `business-v1.json` regenerated (same file name, same layout plus `scenario.now`,
+  `attestation.maildomain` and four more customers). Library `monster-business` 1.2.0, Python package 1.2.0.
 
 A change that breaks existing clients gets a new version of this document and of the vectors. New event types or
 list fields don't count as breaking: §5.3 and §5.5 already say what to do with unknown ones.

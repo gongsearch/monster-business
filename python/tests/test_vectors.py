@@ -12,8 +12,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
 from monster_business import ApiError, MemoryMarks, MonsterBusiness, SecurityError, verify_webhook
-from monster_business.crypto import (Identity, aead_open, attestation_level, b64, b64url, derive, fingerprint, hkdf, match_key, norm,
-                                     unb64, vf_hash)
+from monster_business.client import merge_aliases
+from monster_business.crypto import (Identity, aead_open, attestation_level, b64, b64url, derive, domain_key, fingerprint, hkdf, match_key,
+                                     norm, unb64, vf_hash)
 from monster_business.lists import Lists
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -69,6 +70,11 @@ class Stand:
         return json.dumps(self.s["verifyKey"]).encode()
 
 
+def at(text):
+    """The aware datetime of an ISO time ending in Z."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
 def canonical(v):
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -109,6 +115,37 @@ class VectorsTest(unittest.TestCase):
         for x in a["notAccepted"]:
             self.assertEqual(0, attestation_level("mail", entry(x), key, x["user"]), x["why"])
 
+    def test_maildomain(self):
+        """Individual addresses: a maildomain attestation holds for any address at its domain, for 366 days."""
+        a = self.v["attestation"]
+        md = a["maildomain"]
+        key = unb64(a["key"]["bundle"])
+        now = at(md["now"])
+        for raw, want in md["matchKeys"]:
+            self.assertEqual(want, domain_key(raw), raw)
+        self.assertEqual(md["matchKey"], domain_key(md["value"]))
+        self.assertEqual(md["user"], json.loads(md["attestation"]["st"])["u"])
+        self.assertEqual(json.loads(md["attestation"]["st"])["h"], vf_hash("maildomain", md["attestation"]["s"], md["matchKey"]))
+
+        def entry(value, x):
+            return {"a": value, "vf": [x]}
+        self.assertEqual(md["level"], attestation_level("mail", entry(md["value"], md["attestation"]), key, md["user"], now))
+        self.assertEqual(0, attestation_level("name", entry(md["value"], md["attestation"]), key, md["user"], now))
+        self.assertEqual(0, attestation_level("mail", entry(md["value"], md["attestation"]), key, md["user"], now + timedelta(days=366)))
+        for x in md["notAccepted"]:
+            self.assertEqual(0, attestation_level("mail", entry(x["value"], x["attestation"]), key, x["user"], now), x["why"])
+
+    def test_merge_aliases(self):
+        vf = [{"st": "{}", "sg": "x", "s": "y"}]
+        card = {"m": [{"id": "m1", "t": "Work", "al": 1}, {"id": "m2", "t": "Home", "al": 1},
+                      {"id": "m3", "t": "Other", "a": "real@example.org"}, {"id": "m4", "al": 1}, {"id": "m5", "al": True}]}
+        pa = {"m1": {"a": "acme.k7q2m9ab@example.org", "vf": vf}, "m3": {"a": "not-used@example.org"}, "m4": {"vf": vf}}
+        got = merge_aliases(card, pa)["m"]
+        self.assertEqual(["m1", "m3", "m5"], [e["id"] for e in got])
+        self.assertEqual({"id": "m1", "t": "Work", "al": 1, "a": "acme.k7q2m9ab@example.org", "vf": vf}, got[0])
+        self.assertEqual("real@example.org", got[1]["a"])
+        self.assertEqual([], merge_aliases({"m": [{"id": "m1", "al": 1}]}, None)["m"])
+
     def test_negative(self):
         me = Identity(bytes.fromhex(self.v["login"]["identitySeedHex"]))
         anna = unb64(self.v["scenario"]["server"]["keys"][self.v["ids"]["anna"]])
@@ -132,7 +169,8 @@ class VectorsTest(unittest.TestCase):
     def test_scenario(self):
         sc = self.v["scenario"]
         server = Stand(sc["server"])
-        with MonsterBusiness.login(sc["apiKey"], transport=server, attestation_keys=[sc["server"]["verifyKey"]["fp"]]) as monster:
+        with MonsterBusiness.login(sc["apiKey"], transport=server, attestation_keys=[sc["server"]["verifyKey"]["fp"]],
+                                   clock=lambda: at(sc["now"])) as monster:
             pull = monster.pull().to_json()
             ak = monster._ak
         want = sc["expect"]
@@ -187,7 +225,7 @@ class VectorsTest(unittest.TestCase):
             monster.pull()
             again = monster.pull().to_json()
         self.assertEqual([], again["removed"])
-        self.assertEqual(1, len(again["customers"]))
+        self.assertEqual(len(sc["expect"]["pull"]["customers"]), len(again["customers"]))
         self.assertEqual(1, len(server.consents))
 
     def test_rollback_is_refused(self):

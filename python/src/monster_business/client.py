@@ -8,8 +8,8 @@ import re
 import urllib.parse
 from dataclasses import dataclass, field
 
-from .crypto import (Identity, SecurityError, aead_open, attestation_level, b64, derive, fingerprint, from_json, hmac_sha256,
-                     seal_box, to_json, unb64, unb64url, view_aad)
+from .crypto import (Identity, SecurityError, aead_open, attestation_level, b64, clean_vf, derive, fingerprint, from_json,
+                     hmac_sha256, seal_box, to_json, unb64, unb64url, view_aad)
 from .http import ApiError, Transport
 from .lists import Lists, entries, now_iso
 from .marks import MemoryMarks
@@ -36,6 +36,35 @@ def attestation_keys_for(server: str) -> list:
         return [ATTESTATION_KEY, DEVELOPMENT_ATTESTATION_KEY]
     return [ATTESTATION_KEY]
 _KEY = re.compile(r"mcm_([A-Za-z0-9_-]{8,24})\.([A-Za-z0-9_-]{43})")
+# the longest address taken from a mailbox key's pa (RFC 5321 allows 254)
+_MAX_ADDRESS = 320
+
+
+def merge_aliases(card: dict, pa) -> dict:
+    """Fills in the aliased mail entries of a card ({id, t, al: 1}, without an address) from pa = {entry id: {a, vf}} of
+    the customer's mailbox key (individual mail addresses, PROTOCOL.md §8): a, and vf (at most 5; none if pa has none).
+    An aliased entry without a usable pa entry is left out, not shown empty. Other entries stay as they are."""
+    mails = card.get("m")
+    if not isinstance(mails, list):
+        return card
+    out = []
+    for e in mails:
+        if not isinstance(e, dict) or not (type(e.get("al")) is int and e.get("al") == 1):
+            out.append(e)
+            continue
+        own = pa.get(str(e.get("id"))) if isinstance(pa, dict) and e.get("id") is not None else None
+        a = own.get("a") if isinstance(own, dict) else None
+        if not isinstance(a, str) or not a.strip() or len(a) > _MAX_ADDRESS:
+            continue
+        e["a"] = a
+        vf = clean_vf(own.get("vf"))
+        if vf is not None:
+            e["vf"] = vf
+        else:
+            e.pop("vf", None)
+        out.append(e)
+    card["m"] = out
+    return card
 
 
 @dataclass
@@ -120,7 +149,7 @@ class MonsterBusiness:
             pull = monster.pull()
     """
 
-    def __init__(self, transport, user_id: str, account_key: bytes, identity: Identity, marks=None, attestation_keys=None):
+    def __init__(self, transport, user_id: str, account_key: bytes, identity: Identity, marks=None, attestation_keys=None, clock=None):
         self.t = transport
         self.user_id = user_id
         self._ak = account_key
@@ -128,15 +157,17 @@ class MonsterBusiness:
         self.lists = Lists(transport, user_id, account_key, identity, marks if marks is not None else MemoryMarks())
         self._attestation_key = None
         self._attestation_keys = list(attestation_keys) if attestation_keys is not None else [ATTESTATION_KEY]
+        self._clock = clock  # the time attestation ages are counted against (None: now; the vectors fix it)
 
     # ------------------------------------------------------------------ login (§4)
 
     @classmethod
-    def login(cls, api_key: str, server: str = SERVER, marks=None, transport=None, attestation_keys=None) -> "MonsterBusiness":
+    def login(cls, api_key: str, server: str = SERVER, marks=None, transport=None, attestation_keys=None, clock=None) -> "MonsterBusiness":
         """Logs in with an API key (mcm_…). marks: where the list's rollback mark is kept (FileMarks for a command that
         runs now and then; the default keeps it in memory). attestation_keys: the accepted fingerprints of the
         attestation key (base64 of SHA-256 of its bundle); default $MONSTER_ATTESTATION_FP or the built-in production
-        key (and the development key for a server on this machine)."""
+        key (and the development key for a server on this machine). clock: a function giving the time (an aware
+        datetime) attestation ages are counted against; for tests, the default is now."""
         m = _KEY.fullmatch(api_key.strip())
         if m is None:
             raise ValueError("This is not an API key of mycontact.monster.")
@@ -154,7 +185,7 @@ class MonsterBusiness:
         if b64(identity.bundle) != r["publicKey"]:
             raise SecurityError("identity_mismatch: the server's public key is not this account's")
         keys = attestation_keys if attestation_keys is not None else attestation_keys_for(server)
-        return cls(t, user_id, account_key, identity, marks, keys)
+        return cls(t, user_id, account_key, identity, marks, keys, clock)
 
     def close(self) -> None:
         """Ends the session on the server."""
@@ -249,7 +280,8 @@ class MonsterBusiness:
 
     @staticmethod
     def _group_key(raw) -> dict:
-        """A mailbox key of the shape {k: base64 of 32 bytes, kv: int >= 1, p: view id (UUID)}; else SecurityError."""
+        """A mailbox key of the shape {k: base64 of 32 bytes, kv: int >= 1, p: view id (UUID), pa?: object}; else
+        SecurityError."""
         g = from_json(raw)
         if not isinstance(g, dict) or not isinstance(g.get("k"), str) or not isinstance(g.get("p"), str):
             raise SecurityError("a mailbox key of the wrong shape")
@@ -259,7 +291,10 @@ class MonsterBusiness:
         if len(unb64(g["k"])) != 32:
             raise SecurityError("a mailbox key of the wrong length")
         view_aad(g["p"], kv)  # the view id must be a UUID
-        return {"k": g["k"], "kv": kv, "p": g["p"]}
+        pa = g.get("pa")
+        if pa is not None and not isinstance(pa, dict):
+            raise SecurityError("a mailbox key whose pa is not an object")
+        return {"k": g["k"], "kv": kv, "p": g["p"], "pa": pa}
 
     def _customers(self, lst: dict) -> list:
         ins = entries(lst, "in")
@@ -306,6 +341,8 @@ class MonsterBusiness:
             try:
                 opened = from_json(aead_open(unb64(g["k"]), unb64(view["data"]), view_aad(g["p"], g["kv"])))
                 contact = opened.get("c") if isinstance(opened, dict) and isinstance(opened.get("c"), dict) else None
+                if contact is not None:
+                    contact = merge_aliases(contact, g.get("pa"))
             except Exception as x:  # noqa: BLE001
                 log.warning("A view does not open: %s", x)
         dr = e.get("dr") if isinstance(e.get("dr"), dict) else {}
@@ -317,7 +354,8 @@ class MonsterBusiness:
             fld = Field(str(f.get("t", "")), _str(f.get("e")), level if isinstance(level, int) and not isinstance(level, bool) else 0,
                         str(f.get("s", "")))
             try:
-                fld.verified = attestation_level(fld.type, c.entry(fld), self._verify_key(), c.user_id)
+                now = self._clock() if self._clock is not None else None
+                fld.verified = attestation_level(fld.type, c.entry(fld), self._verify_key(), c.user_id, now)
             except Exception:  # noqa: BLE001 - the key could not be had: nothing is marked
                 fld.verified = 0
             c.fields.append(fld)

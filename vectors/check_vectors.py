@@ -20,6 +20,7 @@ import sys
 import time
 import unicodedata
 import uuid
+from datetime import datetime, timedelta
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -188,24 +189,44 @@ def match_key(t: str, v: dict):
     return None
 
 
+def domain_key(a):
+    """maildomain: the part of a mail address after the last "@", trimmed, lower case."""
+    if not isinstance(a, str) or "@" not in a:
+        return None
+    return a.rsplit("@", 1)[1].strip().lower() or None
+
+
+def iso(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
 def vf_hash(t: str, salt: str, key: str) -> str:
     return b64(hashlib.sha256(("monster-vf-v1\n" + t + "\n" + salt + "\n" + key).encode()).digest())
 
 
-def level(t: str, value, attestation_bundle: bytes, user: str) -> int:
+def level(t: str, value, attestation_bundle: bytes, user: str, now: datetime) -> int:
     """The highest level of the value's valid attestations of type t for the account user (0: none). Statements of
-    version 2 only, naming that account (u)."""
+    version 2 only, naming that account (u). A mail address also through a maildomain statement less than 366 days
+    old at now, counting as level 1."""
     if not isinstance(value, dict) or t == "phone":
         return 0
-    key = match_key(t, value)
     best = 0
     for a in (value.get("vf") or [])[:5]:
         try:
             st = json.loads(a["st"])
-            if st.get("v") != 2 or st.get("t") != t or st.get("u") != user or vf_hash(t, a["s"], key or "") != st.get("h") or key is None:
+            st_t = st.get("t")
+            if st_t != t and not (t == "mail" and st_t == "maildomain"):
                 continue
+            key = domain_key(value.get("a")) if st_t == "maildomain" else match_key(st_t, value)
+            if st.get("v") != 2 or st.get("u") != user or key is None or vf_hash(st_t, a["s"], key) != st.get("h"):
+                continue
+            lv = int(st.get("l", 0))
+            if st_t == "maildomain":
+                if not now - iso(st["at"]) < timedelta(days=366):
+                    continue
+                lv = min(lv, 1)
             if verify(attestation_bundle, "monster-attestation", bytes(32), a["st"].encode(), unb64(a["sg"])):
-                best = max(best, int(st.get("l", 0)))
+                best = max(best, lv)
         except (KeyError, ValueError, TypeError):
             continue
     return best
@@ -266,9 +287,18 @@ def check_steps(v: dict):
 
     def entry(x):
         return {"a": at["value"], "vf": [{"st": x["st"], "sg": x["sg"], "s": x["s"]}]}
-    assert level("mail", entry(at), att, at["user"]) == at["level"]
+    now = iso(v["scenario"]["now"])
+    assert level("mail", entry(at), att, at["user"], now) == at["level"]
     for x in at["notAccepted"]:
-        assert level("mail", entry(x), att, x["user"]) == 0, x["why"]
+        assert level("mail", entry(x), att, x["user"], now) == 0, x["why"]
+    md = at["maildomain"]
+    for raw, want in md["matchKeys"]:
+        assert domain_key(raw) == want, (raw, domain_key(raw), want)
+    assert domain_key(md["value"]) == md["matchKey"]
+    assert vf_hash("maildomain", md["attestation"]["s"], md["matchKey"]) == json.loads(md["attestation"]["st"])["h"]
+    assert level("mail", {"a": md["value"], "vf": [md["attestation"]]}, att, md["user"], iso(md["now"])) == md["level"]
+    for x in md["notAccepted"]:
+        assert level("mail", {"a": x["value"], "vf": [x["attestation"]]}, att, x["user"], iso(md["now"])) == 0, x["why"]
     for raw, want in at["norm"]:
         assert norm(raw) == want, (raw, norm(raw), want)
 
@@ -440,7 +470,7 @@ class Client:
         raise RuntimeError("conflict")
 
     # §8 the pull
-    def pull(self):
+    def pull(self, now: datetime):
         lst = self.update()
         owners = self.bundles(lst, [e["o"] for e in lst["in"]])
         sync = self.t.post("/api/v2/sync", {"mailboxes": [{"m": e["m"]} for e in lst["in"]]})
@@ -466,6 +496,22 @@ class Client:
             vw = views.get(k["p"]) if k else None
             if vw and vw["keyVersion"] == k["kv"]:
                 contact = json.loads(aead_open(unb64(k["k"]), unb64(vw["data"]), view_aad(k["p"], k["kv"])))["c"]
+                # individual mail addresses: an entry {id, t, al: 1} takes a and vf from pa of the mailbox key,
+                # and is left out without them
+                pa = k.get("pa") or {}
+                mails = []
+                for x in contact.get("m", []):
+                    if x.get("al") == 1 and x.get("al") is not True:
+                        own = pa.get(x.get("id"))
+                        if not own or not own.get("a"):
+                            continue
+                        x["a"] = own["a"]
+                        x.pop("vf", None)
+                        if own.get("vf"):
+                            x["vf"] = own["vf"][:5]
+                    mails.append(x)
+                if "m" in contact:
+                    contact["m"] = mails
             dr = e.get("dr") or {}
 
             def entry(i):
@@ -474,7 +520,7 @@ class Client:
                 if i == "n":
                     return contact.get("n")
                 return next((x for part in ("m", "p", "a", "e") for x in contact.get(part, []) if x.get("id") == i), None)
-            fields = [{"t": f["t"], "e": f["e"], "l": f["l"], "s": f["s"], "verified": level(f["t"], entry(f["e"]), att_bundle, e["o"])}
+            fields = [{"t": f["t"], "e": f["e"], "l": f["l"], "s": f["s"], "verified": level(f["t"], entry(f["e"]), att_bundle, e["o"], now)}
                       for f in dr.get("f", [])]
             customers.append({"userId": e["o"], "since": e.get("c"), "request": dr.get("id"), "ref": dr.get("ref"),
                               "fields": fields, "contact": contact})
@@ -497,7 +543,7 @@ def check_scenario(v: dict):
     sc = v["scenario"]
     server = Stand(sc["server"])
     client = Client(server, sc["apiKey"], [v["attestation"]["key"]["fp"]])  # the vectors' key stands in for the pinned one
-    got, lst = client.pull()
+    got, lst = client.pull(iso(sc["now"]))  # attestation ages are counted at the scenario's now
     want = sc["expect"]
     assert canonical(got["customers"]) == canonical(want["pull"]["customers"]), "customers differ"
     assert [{"userId": r["userId"], "ref": r["ref"]} for r in got["removed"]] == want["pull"]["removed"]

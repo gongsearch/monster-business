@@ -136,6 +136,12 @@ class OneCustomerCannotStopAPull(unittest.TestCase):
         _, carl_id = with_carl(server, b'["k"]')
         self._check(pull(server), carl_id)
 
+    def test_mailbox_key_pa_not_an_object(self):
+        server = Hostile(V["scenario"]["server"])
+        k, view_id = carl_view(server)
+        _, carl_id = with_carl(server, to_json({"k": b64(k), "kv": 1, "p": view_id, "pa": [1]}))
+        self._check(pull(server), carl_id)
+
     def test_view_with_infinite_number(self):
         server = Hostile(V["scenario"]["server"])
         k = os.urandom(32)

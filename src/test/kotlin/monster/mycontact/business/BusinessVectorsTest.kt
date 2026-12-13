@@ -21,6 +21,7 @@ import org.junit.Test
 import java.io.File
 import java.security.SecureRandom
 import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 
 /**
@@ -49,6 +50,26 @@ class BusinessVectorsTest {
         for (n in pairs("address")) assertEquals(n.getString(1), n.getJSONArray(0).let { Verify.addressKey(it.getString(0), it.getString(1), it.getString(2)) })
         for (n in pairs("mail")) assertEquals(n.getString(1), Verify.mailKey(n.getString(0)))
         for (h in Json.objects(m.getJSONArray("hash"))) assertEquals(h.getString("h"), Verify.hash(h.getString("t"), h.getString("salt"), h.getString("key")))
+    }
+
+    /** Aliased mail entries ({id, t, al: 1}) are filled in from pa, or left out without it (PROTOCOL.md §8). */
+    @Test
+    fun mergeAliases() {
+        val vf = JSONArray().put(JSONObject().put("st", "{}").put("sg", "x").put("s", "y"))
+        val card = JSONObject().put("m", JSONArray()
+            .put(JSONObject().put("id", "m1").put("t", "Work").put("al", 1))
+            .put(JSONObject().put("id", "m2").put("t", "Home").put("al", 1))
+            .put(JSONObject().put("id", "m3").put("t", "Other").put("a", "real@example.org"))
+            .put(JSONObject().put("id", "m4").put("t", "Other").put("al", 1)))
+        val pa = JSONObject().put("m1", JSONObject().put("a", "acme.k7q2m9ab@example.org").put("vf", vf))
+            .put("m3", JSONObject().put("a", "not-used@example.org")).put("m4", JSONObject().put("vf", vf))
+        val got = BusinessViews.merge(card, pa).getJSONArray("m")
+        assertEquals(listOf("m1", "m3"), Json.objects(got).map { it.getString("id") })
+        assertEquals("acme.k7q2m9ab@example.org", got.getJSONObject(0).getString("a"))
+        assertEquals(Json.canonical(vf), Json.canonical(got.getJSONObject(0).getJSONArray("vf")))
+        assertEquals("real@example.org", got.getJSONObject(1).getString("a"))
+        val none = BusinessViews.merge(JSONObject().put("m", JSONArray().put(JSONObject().put("id", "m1").put("al", 1))), null)
+        assertEquals(0, none.getJSONArray("m").length())
     }
 
     @Test
@@ -130,15 +151,79 @@ class BusinessVectorsTest {
         val mailboxKey = JSONObject().put("k", B64.enc(groupKey)).put("kv", 1).put("p", viewId)
         val wrappedKey = Box.sealSigned(anna, company.bundle(), "mailbox:$mA", Json.canonical(mailboxKey).toByteArray())
 
-        // 4. the list as it was: Ben shared earlier, his key pinned; one address book
-        val mB = UUID.randomUUID().toString()
+        // 3b. individual mail addresses (PROTOCOL.md §8): customers who shared earlier, whose mail entry m1 is aliased.
+        // Their views hold it as {id, t, al: 1}; the address and its maildomain attestation come in their mailbox key's pa.
         val book = UUID.randomUUID().toString()
+        fun maildomain(domain: String, u: String, at: String): JSONObject {
+            val s = B64.enc(bytes(16))
+            val text = Json.canonical(JSONObject().put("v", 2).put("t", "maildomain").put("h", Verify.hash("maildomain", s, domain))
+                .put("m", "catchall").put("l", 1).put("at", at).put("iss", "mycontact.monster").put("u", u))
+            return JSONObject().put("st", text).put("sg", signed(text)).put("s", s)
+        }
+        class Sharer(val name: String, val id: String, val identity: Identity, val mailbox: String, val viewId: String, val wrapped: ByteArray,
+                     val viewBlob: ByteArray, val inEntry: JSONObject, val customer: JSONObject)
+        // fields: type, entry, level answered, status, level now
+        fun sharer(name: String, card: JSONObject, pa: ((String) -> JSONObject)?, expected: (JSONObject) -> JSONObject,
+                   fields: List<List<Any?>>, id: String = UUID.randomUUID().toString()): Sharer {
+            val me = Identity.fromSeed(bytes(32))
+            val mailbox = UUID.randomUUID().toString()
+            val vid = UUID.randomUUID().toString()
+            val gk = bytes(32)
+            val blob = Aead.seal(gk, Json.canonical(JSONObject().put("c", card).put("v", 1)).toByteArray(), Tokens.viewAad(UUID.fromString(vid), 1))
+            val key = JSONObject().put("k", B64.enc(gk)).put("kv", 1).put("p", vid)
+            if (pa != null) key.put("pa", pa(id))
+            val wrapped = Box.sealSigned(me, company.bundle(), "mailbox:$mailbox", Json.canonical(key).toByteArray())
+            val drOf = JSONObject().put("id", "rq_" + B64.url(bytes(12))).put("ref", "K-" + name)
+                .put("f", JSONArray(fields.map { JSONObject().put("t", it[0]).put("e", it[1] ?: JSONObject.NULL).put("l", it[2]).put("s", it[3]) }))
+            val since = "2026-12-01T08:00:00Z"
+            val inEntry = JSONObject().put("m", mailbox).put("o", id).put("c", since).put("dr", drOf).put("b", JSONArray().put(book))
+            val customer = JSONObject().put("userId", id).put("since", since).put("request", drOf.getString("id")).put("ref", "K-" + name)
+                .put("fields", JSONArray(fields.map { JSONObject().put("t", it[0]).put("e", it[1] ?: JSONObject.NULL).put("l", it[2]).put("s", it[3]).put("verified", it[4]) }))
+                .put("contact", expected(JSONObject(card.toString())))
+            return Sharer(name, id, me, mailbox, vid, wrapped, blob, inEntry, customer)
+        }
+        fun aliasCard(given: String) = JSONObject().put("n", JSONObject().put("g", given).put("f", "Beispiel"))
+            .put("m", JSONArray().put(JSONObject().put("id", "m1").put("t", "Work").put("al", 1)))
+        fun aliasPa(address: String, att: JSONObject) = JSONObject().put("m1", JSONObject().put("a", address).put("vf", JSONArray().put(att)))
+        fun filled(address: String, att: JSONObject): (JSONObject) -> JSONObject = { c ->
+            c.getJSONArray("m").getJSONObject(0).put("a", address).put("vf", JSONArray().put(att)); c
+        }
+        val mailFields = listOf(listOf<Any?>("name", "n", 0, "ok", 0))
+        val clara = run {
+            val address = "beispiel-gmbh.k7q2m9ab@clara.example"
+            val id = UUID.randomUUID().toString()
+            val att = maildomain("clara.example", id, "2026-11-13T09:30:00Z")
+            sharer("clara", aliasCard("Clara"), { aliasPa(address, att) }, filled(address, att),
+                mailFields + listOf(listOf("mail", "m1", 1, "ok", 1)), id)
+        }
+        // the statement is more than 366 days old at the scenario's now: level 0, the address is still shown
+        val doraAddress = "beispiel-gmbh.x3vw8pqa@dora.example"
+        val doraId = UUID.randomUUID().toString()
+        val doraAtt = maildomain("dora.example", doraId, "2025-11-01T09:30:00Z")
+        val dora = sharer("dora", aliasCard("Dora"), { aliasPa(doraAddress, doraAtt) }, filled(doraAddress, doraAtt),
+            mailFields + listOf(listOf("mail", "m1", 1, "ok", 0)), doraId)
+        // the statement names Mallory's account: level 0
+        val emilAddress = "beispiel-gmbh.q4rt7wzb@emil.example"
+        val emilAtt = maildomain("emil.example", malloryId, "2026-11-13T09:30:00Z")
+        val emil = sharer("emil", aliasCard("Emil"), { aliasPa(emilAddress, emilAtt) }, filled(emilAddress, emilAtt),
+            mailFields + listOf(listOf("mail", "m1", 1, "ok", 0)))
+        // an aliased entry, but no pa in the mailbox key (the customer's client has not re-boxed it yet): left out
+        val fritzCard = aliasCard("Fritz")
+        fritzCard.getJSONArray("m").put(JSONObject().put("id", "m2").put("t", "Home").put("a", "fritz@example.net"))
+        val fritz = sharer("fritz", fritzCard, null, { c -> c.put("m", JSONArray().put(c.getJSONArray("m").getJSONObject(1))) },
+            mailFields + listOf(listOf("mail", "m1", 1, "ok", 0), listOf("mail", "m2", 0, "ok", 0)))
+        val sharers = listOf(clara, dora, emil, fritz)
+
+        // 4. the list as it was: Ben shared earlier, his key pinned; the customers of 3b; one address book
+        val mB = UUID.randomUUID().toString()
         val benDr = JSONObject().put("id", "rq_" + B64.url(bytes(12))).put("ref", "K-1002")
             .put("f", JSONArray().put(JSONObject().put("t", "name").put("e", "n").put("l", 0).put("s", "ok")))
         val listBefore = JSONObject()
-            .put("in", JSONArray().put(JSONObject().put("m", mB).put("o", benId).put("c", "2026-11-02T08:00:00Z").put("dr", benDr).put("b", JSONArray().put(book))))
+            .put("in", JSONArray().put(JSONObject().put("m", mB).put("o", benId).put("c", "2026-11-02T08:00:00Z").put("dr", benDr).put("b", JSONArray().put(book)))
+                .also { a -> sharers.forEach { a.put(it.inEntry) } })
             .put("out", JSONArray()).put("req", JSONArray()).put("sent", JSONArray()).put("inv", JSONArray())
-            .put("fps", JSONObject().put(benId, B64.url(ben.bundle().fingerprint())))
+            .put("fps", JSONObject().put(benId, B64.url(ben.bundle().fingerprint()))
+                .also { f -> sharers.forEach { f.put(it.id, B64.url(it.identity.bundle().fingerprint())) } })
             .put("ab", JSONArray().put(JSONObject().put("id", book).put("n", "Personal").put("auto", true)))
             .put("tg", JSONObject()).put("abv", 1).put("lv", 6).put("ev", JSONObject())
             .put("x-web", JSONObject().put("kept", "fields a company client does not know stay as they are"))
@@ -173,13 +258,15 @@ class BusinessVectorsTest {
 
         val bundles = JSONObject().put(annaId, B64.enc(anna.bundle().encoded())).put(benId, B64.enc(ben.bundle().encoded()))
             .put(malloryId, B64.enc(mallory.bundle().encoded()))
+        for (x in sharers) bundles.put(x.id, B64.enc(x.identity.bundle().encoded()))
         val verifyKey = JSONObject().put("bundle", B64.enc(attestation.bundle().encoded())).put("fp", B64.enc(attestation.bundle().fingerprint()))
 
         val o = JSONObject()
-        o.put("about", "Test vectors of monster-business/PROTOCOL.md, version 1.1 (attestation statements of version 2). All keys are random and belong to nobody. " +
+        o.put("about", "Test vectors of monster-business/PROTOCOL.md, version 1.2 (attestation statements of version 2, individual mail addresses). All keys are random and belong to nobody. " +
             "Binary values: base64 (standard, with padding) unless the name ends in Hex or Url (base64url without padding).")
         o.put("by", "monster-business " + MonsterBusiness.VERSION)
-        o.put("ids", JSONObject().put("company", companyId).put("anna", annaId).put("ben", benId).put("mallory", malloryId))
+        o.put("ids", JSONObject().put("company", companyId).put("anna", annaId).put("ben", benId).put("mallory", malloryId)
+            .also { i -> sharers.forEach { i.put(it.name, it.id) } })
         o.put("apiKey", JSONObject().put("key", apiKey).put("id", keyId).put("secretUrl", B64.url(secret))
             .put("authHex", hex(auth)).put("wrapKeyHex", hex(wrapKey)).put("loginBody", JSONObject().put("key", keyId + "." + B64.enc(auth))))
         o.put("login", JSONObject().put("response", login).put("wrapAad", "monster-bkey:$keyId").put("accountKeyHex", hex(ak))
@@ -212,7 +299,23 @@ class BusinessVectorsTest {
             .put("norm", JSONArray()
                 .put(JSONArray().put("Müllerstr. 5").put(Verify.norm("Müllerstr. 5")))
                 .put(JSONArray().put("Ｓｃｈöne Grüße").put(Verify.norm("Ｓｃｈöne Grüße")))
-                .put(JSONArray().put("José-María").put(Verify.norm("José-María")))))
+                .put(JSONArray().put("José-María").put(Verify.norm("José-María"))))
+            .put("maildomain", JSONObject().put("type", "maildomain").put("value", "beispiel-gmbh.k7q2m9ab@clara.example").put("matchKey", "clara.example")
+                .put("now", NOW).put("user", clara.id).put("level", 1)
+                .put("attestation", clara.customer.getJSONObject("contact").getJSONArray("m").getJSONObject(0).getJSONArray("vf").getJSONObject(0))
+                .put("notAccepted", JSONArray()
+                    .put(JSONObject().put("value", doraAddress).put("user", doraId).put("attestation", doraAtt)
+                        .put("why", "issued more than 366 days before now: level 0"))
+                    .put(JSONObject().put("value", emilAddress).put("user", emil.id).put("attestation", emilAtt)
+                        .put("why", "a valid statement about Mallory's account, on Emil's address: level 0"))
+                    .put(JSONObject().put("value", "beispiel-gmbh.k7q2m9ab@other.example").put("user", clara.id)
+                        .put("attestation", clara.customer.getJSONObject("contact").getJSONArray("m").getJSONObject(0).getJSONArray("vf").getJSONObject(0))
+                        .put("why", "Clara's statement on an address at another domain: level 0")))
+                .put("matchKeys", JSONArray()
+                    .put(JSONArray().put(" Beispiel.K7Q2M9AB@Clara.Example ").put("clara.example"))
+                    .put(JSONArray().put("a@b@Sub.Example.ORG").put("sub.example.org"))
+                    .put(JSONArray().put("anna@ example.org ").put("example.org"))
+                    .put(JSONArray().put("no-at-sign.example.org").put(JSONObject.NULL)))))
         o.put("consentName", JSONObject().put("context", "consent:$benId").put("recipientSeedHex", hex(ben.seed())).put("data", B64.enc(consentBox))
             .put("plaintext", Json.canonical(consentName)))
         o.put("webhook", JSONObject().put("secret", hookSecret).put("body", hookBody).put("signature", hookSig))
@@ -236,6 +339,7 @@ class BusinessVectorsTest {
             .put("contact", card)
         o.put("scenario", JSONObject()
             .put("apiKey", apiKey)
+            .put("now", NOW)
             .put("server", JSONObject()
                 .put("login", login)
                 .put("accountData", JSONObject().put("data", B64.enc(profileBlob)).put("photo", JSONObject.NULL).put("version", 1))
@@ -243,17 +347,21 @@ class BusinessVectorsTest {
                 .put("inbox", inbox)
                 .put("keys", bundles)
                 .put("mailboxes", JSONObject().put(mA, JSONObject().put("mailbox", mA).put("wrappedKey", B64.enc(wrappedKey))
-                    .put("keyVersion", 1).put("viewVersion", 1).put("updated", "2026-12-13T10:15:01Z")))
-                .put("views", JSONObject().put(viewId, JSONObject().put("data", B64.enc(viewBlob)).put("keyVersion", 1).put("version", 1)))
+                    .put("keyVersion", 1).put("viewVersion", 1).put("updated", "2026-12-13T10:15:01Z"))
+                    .also { mb -> sharers.forEach { mb.put(it.mailbox, JSONObject().put("mailbox", it.mailbox).put("wrappedKey", B64.enc(it.wrapped))
+                        .put("keyVersion", 1).put("viewVersion", 1).put("updated", "2026-12-01T08:00:01Z")) } })
+                .put("views", JSONObject().put(viewId, JSONObject().put("data", B64.enc(viewBlob)).put("keyVersion", 1).put("version", 1))
+                    .also { vs -> sharers.forEach { vs.put(it.viewId, JSONObject().put("data", B64.enc(it.viewBlob)).put("keyVersion", 1).put("version", 1)) } })
                 .put("verifyKey", verifyKey))
             .put("expect", JSONObject()
-                .put("pull", JSONObject().put("customers", JSONArray().put(customer))
+                .put("pull", JSONObject().put("customers", JSONArray().also { a -> sharers.forEach { a.put(it.customer) } }.put(customer))
                     .put("removed", JSONArray().put(JSONObject().put("userId", benId).put("ref", "K-1002"))))
                 .put("consent", JSONArray().put(JSONObject().put("user", benId).put("counterpart", companyId).put("action", "notice_seen")
                     .put("name", consentName)))
                 .put("inboxApplied", JSONArray(Json.objects(inbox).map { it.getString("id") }))
-                .put("list", JSONObject().put("in", JSONArray().put(annaIn)).put("nts", JSONArray())
-                    .put("fps", JSONObject().put(benId, B64.url(ben.bundle().fingerprint())).put(annaId, B64.url(anna.bundle().fingerprint())))
+                .put("list", JSONObject().put("in", JSONArray().also { a -> sharers.forEach { a.put(it.inEntry) } }.put(annaIn)).put("nts", JSONArray())
+                    .put("fps", JSONObject().put(benId, B64.url(ben.bundle().fingerprint())).put(annaId, B64.url(anna.bundle().fingerprint()))
+                        .also { f -> sharers.forEach { f.put(it.id, B64.url(it.identity.bundle().fingerprint())) } })
                     .put("ev", JSONArray().put(shared.getString("i")).put(removed.getString("i")))
                     .put("x-web", listBefore.getJSONObject("x-web")))))
         return o
@@ -334,6 +442,26 @@ class BusinessVectorsTest {
         for (x in Json.objects(a.getJSONArray("notAccepted"))) assertEquals(x.getString("why"), 0, pinned.level("mail", entry(x), x.getString("user")))
         // a key that is not pinned: nothing is verified, even with the fingerprint the same answer gives
         assertEquals(0, Attestations({ keyJson }, listOf(Attestations.PRODUCTION_FP)).level("mail", entry(a), a.getString("user")))
+        // maildomain (individual addresses): the domain is the match key; a year after at it no longer holds
+        val md = a.getJSONObject("maildomain")
+        val atNow = Attestations({ keyJson }, listOf(a.getJSONObject("key").getString("fp")), { Instant.parse(md.getString("now")) })
+        for (pair in (0 until md.getJSONArray("matchKeys").length()).map { md.getJSONArray("matchKeys").getJSONArray(it) }) {
+            assertEquals(pair.opt(1).takeIf { it != JSONObject.NULL }, Attestations.domainKey(pair.getString(0)))
+        }
+        assertEquals(md.getString("matchKey"), Attestations.domainKey(md.getString("value")))
+        fun mdEntry(value: String, x: JSONObject) = JSONObject().put("a", value).put("vf", JSONArray().put(x))
+        val mdSt = JSONObject(md.getJSONObject("attestation").getString("st"))
+        assertEquals(md.getString("user"), mdSt.getString("u"))
+        assertEquals(mdSt.getString("h"), Verify.hash("maildomain", md.getJSONObject("attestation").getString("s"), md.getString("matchKey")))
+        assertEquals(md.getInt("level"), atNow.level("mail", mdEntry(md.getString("value"), md.getJSONObject("attestation")), md.getString("user")))
+        // not for a field of another type, and a maildomain statement does not count as a mail statement's own type
+        assertEquals(0, atNow.level("name", mdEntry(md.getString("value"), md.getJSONObject("attestation")), md.getString("user")))
+        for (x in Json.objects(md.getJSONArray("notAccepted"))) {
+            assertEquals(x.getString("why"), 0, atNow.level("mail", mdEntry(x.getString("value"), x.getJSONObject("attestation")), x.getString("user")))
+        }
+        // the same statement, a year and more later
+        val later = Attestations({ keyJson }, listOf(a.getJSONObject("key").getString("fp")), { Instant.parse(md.getString("now")).plus(Duration.ofDays(366)) })
+        assertEquals(0, later.level("mail", mdEntry(md.getString("value"), md.getJSONObject("attestation")), md.getString("user")))
         val norms = a.getJSONArray("norm")
         for (n in (0 until norms.length()).map { norms.getJSONArray(it) }) assertEquals(n.getString(1), Verify.norm(n.getString(0)))
         val cn = v.getJSONObject("consentName")
@@ -362,7 +490,8 @@ class BusinessVectorsTest {
     private fun checkScenario(s: JSONObject, ids: JSONObject) {
         val server = Stand(s.getJSONObject("server"))
         val pin = listOf(s.getJSONObject("server").getJSONObject("verifyKey").getString("fp"))
-        val pull = MonsterBusiness.login(s.getString("apiKey"), server, pin) { server.get(it) }.use { it.pull() }.toJson()
+        val now = Instant.parse(s.getString("now"))
+        val pull = MonsterBusiness.login(s.getString("apiKey"), server, pin, { now }) { server.get(it) }.use { it.pull() }.toJson()
         val e = s.getJSONObject("expect")
         val want = e.getJSONObject("pull")
         assertEquals(Json.canonical(want.getJSONArray("customers")), Json.canonical(pull.getJSONArray("customers")))
@@ -455,5 +584,7 @@ class BusinessVectorsTest {
 
     private companion object {
         const val FAR_FUTURE = 4102444800000L // 2100-01-01
+        /** The time the scenario's attestations are checked at (their age, PROTOCOL.md §6). */
+        const val NOW = "2026-12-13T12:00:00Z"
     }
 }

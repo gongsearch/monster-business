@@ -10,7 +10,7 @@
         for r in pull.removed:
             ...  # delete r.user_id's data unless the law requires keeping them
 """
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 from .client import SERVER, Customer, Field, MonsterBusiness, Pull, Removal  # noqa: E402
 from .crypto import SecurityError  # noqa: E402

@@ -83,7 +83,7 @@ class BusinessHardeningTest {
     @Test
     fun mailboxKeyWithWrongTypes() {
         for (raw in listOf("""{"k":"%k","kv":1,"p":5}""", """{"k":"%k","kv":"1","p":"%p"}""", """{"k":"%k","kv":1e400,"p":"%p"}""",
-            """{"k":5,"kv":1,"p":"%p"}""", """{"k":"%k","kv":1,"p":"not-a-uuid"}""", """["k"]""")) {
+            """{"k":5,"kv":1,"p":"%p"}""", """{"k":"%k","kv":1,"p":"not-a-uuid"}""", """["k"]""", """{"k":"%k","kv":1,"p":"%p","pa":[1]}""")) {
             freshMarks()
             val s = stand()
             val (k, view) = carlView(s)

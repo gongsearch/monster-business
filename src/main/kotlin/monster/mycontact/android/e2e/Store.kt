@@ -168,7 +168,7 @@ object Store {
             val key = B64.dec(r.getString("k"))
             val kv = r.optInt("kv", 1)
             val viewId = r.getString("p")
-            val view = Contact.renderView(profile, r.getString("u"), effectivePhoto(r, globalPhoto), nameAllowed(r))
+            val view = renderGroupView(c, profile, group, globalPhoto)
             val aad = Tokens.viewAad(UUID.fromString(viewId), kv)
             var attempt = 1
             while (true) {
@@ -193,6 +193,29 @@ object Store {
         }
         if (changed.isNotEmpty()) for (listener in viewListeners) listener(c, changed)
         return changed
+    }
+
+    /**
+     * A public page's own addresses (individual mail addresses, docs/alias-mail-draft.md §3): the group's view carries
+     * them directly (r = "page:<id>", no prefix); alg and alp are written on the record the first time. null: not a
+     * page, or nothing aliased in it.
+     */
+    fun pageAliases(c: Ctx, profile: JSONObject, group: Group): Map<String, JSONObject>? {
+        val r = group.record
+        if (Json.str(r, "pub") == null) return null
+        val plan = Alias.plan(c, profile)
+        if (plan.visible(r.getString("u")).isEmpty()) return null
+        if (!r.has("alg")) {
+            r.put("alg", 0).put("alp", "") // a page has no recipient's name (the group's name stays the owner's)
+            storeGroup(c, group)
+        }
+        return plan.page(r)
+    }
+
+    /** The view a group sees (with the request scope and a page's own addresses). */
+    fun renderGroupView(c: Ctx, profile: JSONObject, group: Group, globalPhoto: JSONObject?): String {
+        val r = group.record
+        return Contact.renderView(profile, r.getString("u"), effectivePhoto(r, globalPhoto), nameAllowed(r), pageAliases(c, profile, group))
     }
 
     /**

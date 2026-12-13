@@ -50,6 +50,10 @@ with MonsterBusiness.login(os.environ["MONSTER_API_KEY"], marks=FileMarks("/var/
 - **Verified levels:** `verified` counts only attestations the server signed for that customer's own account
   (statements of version 2), checked against the attestation key built into the package. For a key rotation, pass
   `attestation_keys=[…]` to `login` or set `MONSTER_ATTESTATION_FP` (comma-separated fingerprints).
+- **Individual mail addresses (1.2.0):** a customer with a mail domain of their own can give your company its own
+  address there. The package fills it into the card from the customer's signed mailbox key (the entry in `m` carries
+  `al: 1` and the address in `a`); its field counts as verified 1 when the customer proved the domain (attestation
+  `maildomain`, valid for a year). An aliased entry whose address is not there yet is left out of the card.
 - **Threads:** one `MonsterBusiness` per thread, or a lock around it.
 - **Keep the API key secret:** whoever has it can read all your customers' data.
 

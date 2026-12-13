@@ -10,6 +10,7 @@ import os
 import re
 import unicodedata
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -210,6 +211,9 @@ def verify_rotation(old_bundle: bytes, next_bundle: bytes, statement: bytes) -> 
 # ---------------------------------------------------------------------- attestations (§6)
 
 _MAX_VF = 5
+MAILDOMAIN = "maildomain"
+# a maildomain attestation holds while its "at" is less than 366 days ago (renewed yearly)
+MAILDOMAIN_VALID = timedelta(days=366)
 
 
 def norm(x: str | None) -> str:
@@ -255,35 +259,79 @@ def match_key(t: str, value) -> str | None:
     return None
 
 
+def domain_key(a) -> str | None:
+    """The match key of type maildomain of a mail address: the part after the last "@", trimmed, lower case."""
+    if not isinstance(a, str) or "@" not in a:
+        return None
+    return a.rsplit("@", 1)[1].strip().lower() or None
+
+
+def _fresh(at, now: datetime) -> bool:
+    """True if the statement time at (ISO 8601) is less than 366 days before now."""
+    if not isinstance(at, str):
+        return False
+    try:
+        t = datetime.fromisoformat(at[:-1] + "+00:00" if at.endswith("Z") else at)
+    except ValueError:
+        return False
+    if t.tzinfo is None:
+        return False
+    return now - t < MAILDOMAIN_VALID
+
+
+def clean_vf(raw) -> list | None:
+    """vf from untrusted JSON: at most 5, of the three strings only (None if nothing is left)."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for v in raw:
+        if len(out) >= _MAX_VF:
+            break
+        if not isinstance(v, dict) or not all(isinstance(v.get(k), str) for k in ("st", "sg", "s")):
+            continue
+        if len(v["st"]) > 1000 or len(v["sg"]) > 6000 or len(v["s"]) > 64:
+            continue
+        out.append({"st": v["st"], "sg": v["sg"], "s": v["s"]})
+    return out or None
+
+
 def vf_hash(t: str, salt: str, key: str) -> str:
     return b64(hashlib.sha256(("monster-vf-v1\n" + t + "\n" + salt + "\n" + key).encode("utf-8")).digest())
 
 
-def attestation_level(t: str, value, key_bundle: bytes, user_id: str) -> int:
+def attestation_level(t: str, value, key_bundle: bytes, user_id: str, now: datetime | None = None) -> int:
     """The highest level of the value's valid attestations of type t for the account user_id (0: none, always 0 for
     phones). Only statements of version 2 count, and only if they name that account (u): a value copied with its mark
-    from someone else's card proves nothing (§6)."""
+    from someone else's card proves nothing (§6). A mail address also counts as level 1 through a maildomain
+    attestation (its domain is the match key) issued less than 366 days before now (default: the current time)."""
     if t == "phone" or not isinstance(value, dict) or not isinstance(user_id, str):
         return 0
-    key = match_key(t, value)
     vf = value.get("vf")
-    if key is None or not isinstance(vf, list):
+    if not isinstance(vf, list):
         return 0
+    types = ("mail", MAILDOMAIN) if t == "mail" else (t,)
+    now = now if now is not None else datetime.now(timezone.utc)
     best = 0
     for a in vf[:_MAX_VF]:
         if not isinstance(a, dict) or not all(isinstance(a.get(k), str) for k in ("st", "sg", "s")):
             continue
         try:
             st = from_json(a["st"].encode("utf-8"))
-            if not isinstance(st, dict) or st.get("v") != 2 or isinstance(st.get("v"), bool) or st.get("t") != t:
+            if not isinstance(st, dict) or st.get("v") != 2 or isinstance(st.get("v"), bool) or st.get("t") not in types:
                 continue
             if st.get("u") != user_id or not isinstance(st.get("h"), str):
                 continue
             level = st.get("l", 0)
             if not isinstance(level, int) or isinstance(level, bool):
                 continue
-            if vf_hash(t, a["s"], key) != st["h"]:
+            st_t = st["t"]
+            key = domain_key(value.get("a")) if st_t == MAILDOMAIN else match_key(st_t, value)
+            if key is None or vf_hash(st_t, a["s"], key) != st["h"]:
                 continue
+            if st_t == MAILDOMAIN:
+                if not _fresh(st.get("at"), now):
+                    continue
+                level = min(level, 1)
             if verify(key_bundle, "monster-attestation", bytes(32), a["st"].encode("utf-8"), unb64(a["sg"])):
                 best = max(best, level)
         except (ValueError, TypeError):

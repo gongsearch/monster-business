@@ -139,7 +139,7 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
     }
 
     companion object {
-        const val VERSION = "1.1.0"
+        const val VERSION = "1.2.0"
         const val SERVER = "https://mycontact.monster"
         private const val TAG = "monster-business"
         private val KEY = Regex("^mcm_([A-Za-z0-9_-]{8,24})\\.([A-Za-z0-9_-]{43})$")
@@ -165,9 +165,12 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
             return login(m.value, http, attestationKeys ?: Attestations.defaults(server)) { http.get(it) }
         }
 
-        /** The login over any transport (the test vectors run it against a stand-in server; PROTOCOL.md §3). */
+        /**
+         * The login over any transport (the test vectors run it against a stand-in server; PROTOCOL.md §3). [clock]: the
+         * time attestation ages are counted against (the vectors' scenario fixes it).
+         */
         internal fun login(apiKey: String, t: Transport, attestationKeys: List<String> = listOf(Attestations.PRODUCTION_FP),
-                           get: (String) -> ByteArray): MonsterBusiness {
+                           clock: () -> Instant = Instant::now, get: (String) -> ByteArray): MonsterBusiness {
             val m = KEY.matchEntire(apiKey.trim()) ?: throw IllegalArgumentException("This is not an API key of mycontact.monster.")
             val (id, secretText) = m.destructured
             val secret = B64.fromUrl(secretText)
@@ -176,7 +179,7 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
             val r = t.post("/api/b/v1/login", JSONObject().put("key", id + "." + B64.enc(auth)))
             val accountKey = Aead.open(wrapKey, B64.dec(r.getString("wrap")), "monster-bkey:$id".toByteArray())
             val keys = AccountFlows.openIdentity(r.getString("userid"), accountKey, r.getString("identity"), r.getString("publicKey"))
-            return MonsterBusiness(t, Attestations(get, attestationKeys), Ctx(t, keys, fetch = get))
+            return MonsterBusiness(t, Attestations(get, attestationKeys, clock), Ctx(t, keys, fetch = get))
         }
     }
 }

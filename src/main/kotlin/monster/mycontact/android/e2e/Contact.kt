@@ -130,6 +130,8 @@ object Contact {
         }
         if (list == "a" && raw?.opt("h") != null && raw.opt("h") != JSONObject.NULL) e.put("h", cleanHours(raw.opt("h")))
         if (list == "m" || list == "a" || list == "e") Verify.cleanVf(raw?.opt("vf"))?.let { e.put("vf", it) } // attestations (§7.13)
+        // individual addresses at a proved catch-all domain (docs/alias-mail-draft.md §2)
+        if (list == "m") Alias.domainOf(raw)?.let { e.put("al", JSONObject().put("d", it)) }
         return e
     }
 
@@ -336,12 +338,30 @@ object Contact {
      * group sees ({id, k, t}) or null. names: for a group answering a company's data request, the parts of the name
      * object it may see (an allow-list, security review B4), with only the attestations of the name types they make
      * up; null: the whole name object (ordinary groups).
+     *
+     * A mail entry with individual addresses (al, docs/alias-mail-draft.md §3) shows as {id, t, al: 1}: each recipient
+     * gets its own address in its mailbox key. A public page has no mailbox key: [aliases] (entry id → {a, vf}) puts
+     * the page's own address into its view instead.
      */
-    fun renderView(profile: JSONObject, groupId: String, photo: JSONObject? = null, names: Set<String>? = null): String {
+    fun renderView(profile: JSONObject, groupId: String, photo: JSONObject? = null, names: Set<String>? = null, aliases: Map<String, JSONObject>? = null): String {
         val c = Json.copy(profile)
         for (list in LISTS.keys) {
-            val visible = Json.objects(c.optJSONArray(list)).filter { e -> Json.strings(e.optJSONArray("g")).contains(groupId) }
+            var visible = Json.objects(c.optJSONArray(list)).filter { e -> Json.strings(e.optJSONArray("g")).contains(groupId) }
             for (e in visible) e.remove("g")
+            if (list == "m") visible = visible.map { e ->
+                if (!e.has("al")) return@map e
+                val given = aliases?.get(e.optString("id"))
+                val a = given?.opt("a") as? String
+                if (given == null || a.isNullOrEmpty()) Alias.placeholder(e)
+                else JSONObject().also { out ->
+                    // a public page's own address: {id, t, l?, a, vf?}
+                    e.opt("id")?.let { out.put("id", it) }
+                    e.opt("t")?.let { out.put("t", it) }
+                    e.opt("l")?.takeIf { it != JSONObject.NULL }?.let { out.put("l", it) }
+                    out.put("a", a)
+                    given.optJSONArray("vf")?.takeIf { it.length() > 0 }?.let { out.put("vf", Json.copy(it)) }
+                }
+            }
             if (visible.isNotEmpty()) c.put(list, Json.array(visible)) else c.remove(list)
         }
         if (names != null) {
