@@ -4,7 +4,7 @@ Read the data your customers share with your company on [mycontact.monster](http
 
 Customers' data are end-to-end encrypted with post-quantum keys. This package decrypts them on your machine: the
 server never sees them in the clear. It does the same as the Java library and command line of `monster-business`, and
-follows `PROTOCOL.md` in that directory.
+follows [PROTOCOL.md](https://github.com/gongsearch/monster-business/blob/main/PROTOCOL.md).
 
 Requirements: Python 3.10+ and [cryptography](https://cryptography.io) 46 or newer, which brings ML-KEM and ML-DSA.
 

@@ -20,6 +20,8 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://mycontact.monster"
+Source = "https://github.com/gongsearch/monster-business"
+Protocol = "https://github.com/gongsearch/monster-business/blob/main/PROTOCOL.md"
 
 [project.scripts]
 monster-business = "monster_business.cli:main"
