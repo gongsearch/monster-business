@@ -57,9 +57,10 @@ hands out an older copy of the list. The default is `$MONSTER_STATE_DIR` or `~/.
 For systems in any language: the bridge runs **at the company** and holds the API key. It serves the decrypted data as
 plain JSON on the company's own network. The data never reach mycontact.monster in the clear.
 
-    sh docker/build.sh                      # builds the image monster-business:1.0.0
     docker run -d --name monster-bridge -p 127.0.0.1:8080:8080 -v monster-bridge:/data \
-      -e MONSTER_API_KEY=mcm_… -e MONSTER_BRIDGE_TOKEN=<at least 32 random characters> monster-business:1.0.0
+      -e MONSTER_API_KEY=mcm_… -e MONSTER_BRIDGE_TOKEN=<at least 32 random characters> ghcr.io/gongsearch/monster-business:1.0.0
+
+The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.0.0`).
 
 Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`:
 

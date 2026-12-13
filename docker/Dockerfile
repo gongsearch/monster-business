@@ -4,7 +4,9 @@ FROM eclipse-temurin:21-jre-alpine
 
 LABEL org.opencontainers.image.title="monster-business bridge" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.url="https://mycontact.monster"
+      org.opencontainers.image.url="https://mycontact.monster" \
+      org.opencontainers.image.source="https://github.com/gongsearch/monster-business" \
+      org.opencontainers.image.description="The monster-business bridge: serves a company's decrypted mycontact.monster customer data as JSON on its own network"
 
 RUN addgroup -S monster && adduser -S -G monster -h /data monster \
     && mkdir -p /data /opt/monster-business && chown monster:monster /data && chmod 700 /data
