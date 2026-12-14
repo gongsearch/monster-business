@@ -133,21 +133,45 @@ def verify(bundle: bytes, context: str, recipient_fp: bytes, message: bytes, sig
 
 
 class Identity:
-    """An account's keys, derived from its 32-byte identity seed (§3.1)."""
+    """An account's keys, derived from its 32-byte identity seed (§3.1); or decrypt-only (decrypt_only)."""
 
     def __init__(self, seed: bytes):
         if len(seed) != 32:
             raise ValueError("identity seed must be 32 bytes")
         self.seed = bytes(seed)
-        expanded = hashlib.shake_256(hkdf(seed, "monster-xwing-v1")).digest(96)
+        self._xwing(hkdf(seed, "monster-xwing-v1"))
+        ed = Ed25519PrivateKey.from_private_bytes(hkdf(seed, "monster-ed25519-v1"))
+        ml = MLDSA65PrivateKey.from_seed_bytes(hkdf(seed, "monster-mldsa65-v1"))
+        self.bundle = (b"\x01" + self._xwing_public + ed.public_key().public_bytes_raw() + ml.public_key().public_bytes_raw())
+        self.fingerprint = fingerprint(self.bundle)
+
+    def _xwing(self, xwing_private: bytes) -> None:
+        self._xwing_private = bytes(xwing_private)
+        expanded = hashlib.shake_256(self._xwing_private).digest(96)
         self._mlkem = MLKEM768PrivateKey.from_seed_bytes(expanded[:64])
         self._x25519 = X25519PrivateKey.from_private_bytes(expanded[64:])
         self._x25519_public = self._x25519.public_key().public_bytes_raw()
-        ed = Ed25519PrivateKey.from_private_bytes(hkdf(seed, "monster-ed25519-v1"))
-        ml = MLDSA65PrivateKey.from_seed_bytes(hkdf(seed, "monster-mldsa65-v1"))
-        self.bundle = (b"\x01" + self._mlkem.public_key().public_bytes_raw() + self._x25519_public
-                       + ed.public_key().public_bytes_raw() + ml.public_key().public_bytes_raw())
-        self.fingerprint = fingerprint(self.bundle)
+        self._xwing_public = self._mlkem.public_key().public_bytes_raw() + self._x25519_public
+
+    @classmethod
+    def decrypt_only(cls, xwing_private: bytes, bundle: bytes) -> "Identity":
+        """An identity that only opens boxes: its X-Wing private key (decryption_key()) and its public bundle, whose
+        X-Wing part must be the key's (an earlier identity in the list's oxk, PROTOCOL.md §5)."""
+        if len(xwing_private) != 32:
+            raise ValueError("X-Wing private key must be 32 bytes")
+        xwing, _, _ = _parts(bundle)
+        identity = cls.__new__(cls)
+        identity.seed = None
+        identity._xwing(xwing_private)
+        if not hmac.compare_digest(identity._xwing_public, xwing):
+            raise SecurityError("the X-Wing key does not match the bundle")
+        identity.bundle = bytes(bundle)
+        identity.fingerprint = fingerprint(identity.bundle)
+        return identity
+
+    def decryption_key(self) -> bytes:
+        """The X-Wing private key (HKDF(seed, "monster-xwing-v1")): opens boxes, cannot sign."""
+        return self._xwing_private
 
     def _decapsulate(self, ct: bytes) -> bytes:
         ct_m, ct_x = ct[:1088], ct[1088:XWING_CIPHERTEXT]

@@ -85,4 +85,17 @@ object AccountFlows {
         if (B64.enc(identity.bundle().encoded()) != publicKey) throw SecurityException("identity_mismatch")
         return Keys(userId, accountKey, identity)
     }
+
+    /**
+     * Keys that can read but not sign (the local proxy, API repo docs/local-proxy-draft.md §3.1): the identity is only
+     * the X-Wing private key, which must match the published bundle; any signing throws.
+     */
+    fun openDecryptOnly(userId: String, accountKey: ByteArray, xwingKey: ByteArray, publicKey: String): Keys {
+        val identity = try {
+            Identity.decryptOnly(xwingKey, Identity.PublicBundle(B64.dec(publicKey)))
+        } catch (e: IllegalArgumentException) {
+            throw SecurityException("identity_mismatch")
+        }
+        return Keys(userId, accountKey, identity)
+    }
 }

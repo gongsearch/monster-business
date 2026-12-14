@@ -12,7 +12,7 @@
         for w in pull.withdrawn:
             ...  # delete that value of w["userId"] (w["kind"], w["id"]; w.get("address") for a replaced address)
 """
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 
 from .client import SERVER, Customer, Field, MonsterBusiness, Pull, Removal  # noqa: E402
 from .crypto import SecurityError  # noqa: E402

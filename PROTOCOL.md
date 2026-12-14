@@ -260,7 +260,8 @@ list = JSON(Aead.open(derive(AK, "connections"), data, aad = "monster-list:" + u
 | `ev`, `evf` | Merged event ids and their floor (§5.3) |
 | `lv` | The list's own counter, raised on every write |
 | `ab` | Address books `[{id, n, auto}]`. Every `in` entry without `b` gets `b` = the ids of the books with `auto: true`. If `ab` is missing, add `[{id: new UUID, n: "Personal", auto: true}]`; if `tg` or `abv` is missing, add `tg: {}` and `abv: 1`. |
-| `oid` | Earlier identity seeds (base64), after a key change: try them too when a box doesn't open |
+| `oxk` | Earlier identities, after a key change: `[{x: X-Wing private key = HKDF(seed, "monster-xwing-v1"), b: public bundle}]` (base64). Try them too when a box doesn't open; they open boxes but cannot sign (the X-Wing part of `b` must be `x`'s). |
+| `oid` | The earlier form of `oxk`: the whole identity seeds (base64). Read it too; when you write the list, turn each seed into an `oxk` entry and remove `oid`, so nobody who opens the list can sign with a retired identity. |
 
 Everything else belongs to the web portal: keep it unchanged.
 
@@ -274,7 +275,7 @@ Each inbox entry is a box with context `inbox:<company id>` holding an event, a 
 - the type's own fields.
 
 **For each entry:**
-1. **Open** the box with your identity (and those in `oid`). If it doesn't open, **drop** it: send its id in `applied`.
+1. **Open** the box with your identity (and those in `oxk`, or `oid`). If it doesn't open, **drop** it: send its id in `applied`.
 2. **Find the sender's key:** `keys` for `f` (§5.4).
    - Key changed and not confirmed: **leave** the entry in the inbox. Don't drop it, don't apply it.
    - No key: **drop** the entry.
@@ -548,6 +549,13 @@ or written to disk). An error before that keeps the old state, and the same valu
 pull: handle them idempotently. The libraries save it at the end of `pull()`, or, with `pull(confirm=false)`, in
 `confirmRemovals(pull)` / `confirm_removed(pull)`.
 
+**Retention:** a client that keeps removals or withdrawn values in a log of its own (as the bridge does, `README.md`)
+deletes each entry within the deletion period of the business terms (clause 3.3: 30 days after it was received),
+together with its copies. The bridge stamps each entry with the time it was logged (`logged`) and deletes entries
+older than 30 days on start, after each pull and when a log is read; its numbers `n` keep growing (the highest one is
+kept), so a caller asking `after=<n>` is not confused by the gap. Whoever reads such a log must take what it needs
+within these 30 days.
+
 ## 9. Webhooks
 
 If the company set a webhook in the portal, the server calls it when something changes:
@@ -631,7 +639,7 @@ These are also open to API keys, but not used by the pull:
 
 The events carry `t` in the year 2100, so the vectors never become too old.
 
-**Not covered yet:** rotation chains (§5.4), earlier identities (`oid`), the rollback mark, photos.
+**Not covered yet:** rotation chains (§5.4), earlier identities (`oxk`, `oid`; the shared conversion vector is in the web's test/e2e/oldkeys.test.js, the app's OldKeysTest and python/tests/test_oldkeys.py), the rollback mark, photos.
 
 ## 12. Security checklist
 
@@ -690,6 +698,10 @@ The events carry `t` in the year 2100, so the vectors never become too old.
   Library `monster-business` 1.3.0 (`Pull.withdrawn`, `Withdrawals`, `confirmRemovals(pull)`, the bridge's
   `GET /withdrawn`), Python package 1.3.0 (`Pull.withdrawn`, `withdrawn()`, `next_state()`, `confirm_removed(pull)`).
   Clients that ignore it keep working; the business terms still ask the company to delete withdrawn values.
+  - **Library 1.4.0:** the bridge's logs keep an entry 30 days after it was logged (§8.1, Retention; entries get
+    `logged`), and `Bridge.stop()` ends its threads.
+    Earlier identities in the list are kept as `oxk` (decryption key and bundle, no seed; §5.3), read in both forms
+    and written as `oxk`; `Identity.decryptOnly` (Python `Identity.decrypt_only`).
 
 A change that breaks existing clients gets a new version of this document and of the vectors. New event types or
 list fields don't count as breaking: §5.3 and §5.5 already say what to do with unknown ones.

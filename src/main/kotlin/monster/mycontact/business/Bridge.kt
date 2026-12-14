@@ -13,10 +13,17 @@ import java.nio.channels.Channels
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
-import java.util.concurrent.Executors
+import java.time.Duration
+import java.time.Instant
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The bridge (`java -jar monster-business.jar serve`, the Docker image): runs at the company, holds the API key, and
@@ -27,10 +34,15 @@ import java.util.concurrent.Executors
  *   go into their logs first; only after that are the removals confirmed to the customers and the state for withdrawn
  *   values saved.
  * - `GET /customers`: the result of the last pull (pulls first if there was none).
- * - `GET /removed?after=<n>`: the removal log from entry n on ({entries: [{n, userId, ref, at}], last}); kept in the
- *   state directory, so no removal is lost if a caller misses a pull's answer.
+ * - `GET /removed?after=<n>`: the removal log from entry n on ({entries: [{n, userId, ref, at, logged}], last}); kept in
+ *   the state directory, so no removal is lost if a caller misses a pull's answer.
  * - `GET /withdrawn?after=<n>`: the log of withdrawn values (PROTOCOL.md §8.1) from entry n on ({entries: [{n, userId,
- *   kind, id, reason, address?, at}], last}), kept the same way.
+ *   kind, id, reason, address?, at, logged}], last}), kept the same way.
+ *
+ * Both logs keep an entry for [RETENTION] (30 days, the deletion period of the business terms, clause 3.3) after it was
+ * logged (`logged`); older entries are deleted on start, after each pull and when a log is read. The numbers n keep
+ * growing (the highest one given is kept in `<log>.last`), so `after=<n>` keeps working; a caller must take what it
+ * needs within the 30 days.
  * - `GET /usage`: the metering counters. `GET /health`: {ok, version}, without the token.
  *
  * No TLS of its own: put it on a private network or behind your reverse proxy, never on the internet. Without Docker it
@@ -47,6 +59,10 @@ class Bridge(
     private var client: MonsterBusiness? = null
     private var last: JSONObject? = null
     private val lock = Any()
+    private val servers = ArrayList<Pair<HttpServer, ExecutorService>>()
+
+    /** The time; for tests. */
+    internal var now: () -> Instant = { Instant.now() }
 
     /**
      * Called after each pull (POST /pull, the first GET /customers, or [pull]) with its result, once the removals and
@@ -63,11 +79,33 @@ class Bridge(
         // JDK's server once, when it is first used
         if (System.getProperty("sun.net.httpserver.maxReqTime") == null) System.setProperty("sun.net.httpserver.maxReqTime", REQUEST_SECONDS.toString())
         if (System.getProperty("sun.net.httpserver.maxRspTime") == null) System.setProperty("sun.net.httpserver.maxRspTime", RESPONSE_SECONDS.toString())
+        try {
+            synchronized(lock) { prune() }
+        } catch (e: Exception) {
+            System.err.println("monster-business bridge: the logs could not be pruned: " + (e.message ?: e.toString()))
+        }
         val http = HttpServer.create(InetSocketAddress(host, port), 0)
         http.createContext("/") { ex -> handle(ex) }
-        http.executor = Executors.newFixedThreadPool(THREADS)
+        // daemon threads that end when idle: a server stopped without [stop] (only HttpServer.stop) leaves no threads
+        val pool = ThreadPoolExecutor(THREADS, THREADS, IDLE_SECONDS, TimeUnit.SECONDS, LinkedBlockingQueue()) { r ->
+            Thread(r, "monster-business-bridge-" + THREAD_NUMBER.incrementAndGet()).apply { isDaemon = true }
+        }.apply { allowCoreThreadTimeOut(true) }
+        http.executor = pool
         http.start()
+        synchronized(servers) { servers.add(http to pool) }
         return http
+    }
+
+    /**
+     * Stops what [start] started: the HTTP servers (requests running get [STOP_SECONDS] to finish) and their threads.
+     * Stopping only the HttpServer [start] returned is enough too: the idle threads end by themselves.
+     */
+    fun stop() {
+        val all = synchronized(servers) { servers.toList().also { servers.clear() } }
+        for ((h, pool) in all) {
+            h.stop(STOP_SECONDS)
+            pool.shutdown()
+        }
     }
 
     private fun handle(ex: HttpExchange) {
@@ -137,7 +175,8 @@ class Bridge(
         val result = pull.toJson()
         append(removedLog, pull.removed.map { it.toJson() }) { e -> e.optString("userId") + "\u0000" + e.optString("at") + "\u0000" + e.optString("ref") }
         // the same value of the same pull only once (the time differs from pull to pull)
-        append(withdrawnLog, pull.withdrawn.map { it.toJson() }) { e -> Json.canonical(JSONObject(e.toString()).also { it.remove("n") }) }
+        append(withdrawnLog, pull.withdrawn.map { it.toJson() }) { e -> Json.canonical(JSONObject(e.toString()).also { it.remove("n"); it.remove("logged") }) }
+        prune()
         try {
             c.confirmRemovals(pull)
         } catch (e: ApiException) {
@@ -159,16 +198,20 @@ class Bridge(
 
     // ------------------------------------------------------------------ the logs (removals, withdrawn values)
 
-    /** Appends [items] with the next numbers n, skipping those whose [same] key is in the log already. */
+    /**
+     * Appends [items] with the next numbers n and the time they are logged, skipping those whose [same] key is in the
+     * log already.
+     */
     private fun append(log: File, items: List<JSONObject>, same: (JSONObject) -> String) {
         if (items.isEmpty()) return
         val all = entries(log)
         val seen = all.map { same(it) }.toMutableSet()
-        var n = all.maxOfOrNull { it.optLong("n") } ?: 0
+        var n = last(log, all)
+        val logged = now().toString()
         val lines = StringBuilder()
         for (e in items) {
             if (!seen.add(same(e))) continue
-            lines.append(e.put("n", ++n).toString()).append('\n')
+            lines.append(e.put("n", ++n).put("logged", logged).toString()).append('\n')
         }
         if (lines.isEmpty()) return
         // mode 600, appended and synced; never through a symbolic link
@@ -211,8 +254,87 @@ class Bridge(
     }
 
     private fun page(log: File, after: Long): JSONObject = synchronized(lock) {
+        prune(log)
         val all = entries(log)
-        JSONObject().put("entries", JSONArray(all.filter { it.optLong("n") > after })).put("last", all.maxOfOrNull { it.optLong("n") } ?: 0)
+        JSONObject().put("entries", JSONArray(all.filter { it.optLong("n") > after })).put("last", last(log, all))
+    }
+
+    private fun lastFile(log: File) = File(log.parentFile, log.name.substringBefore('.') + ".last")
+
+    /** The highest n given in [log]: the highest one in it, or the one kept when older entries were deleted. */
+    private fun last(log: File, all: List<JSONObject>): Long {
+        val kept = try {
+            Files.newByteChannel(lastFile(log).toPath(), setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { ch ->
+                String(Channels.newInputStream(ch).readAllBytes(), Charsets.UTF_8).trim().toLong()
+            }
+        } catch (_: NoSuchFileException) {
+            0L
+        } catch (_: NumberFormatException) {
+            throw IllegalStateException("${lastFile(log)} is damaged; it must hold the highest n given in ${log.name}")
+        }
+        return maxOf(kept, all.maxOfOrNull { it.optLong("n") } ?: 0L)
+    }
+
+    /** Deletes the entries of both logs older than [RETENTION]. */
+    private fun prune() {
+        prune(removedLog)
+        prune(withdrawnLog)
+    }
+
+    /**
+     * Deletes the entries of [log] logged more than [RETENTION] ago, and damaged lines. An entry without a readable
+     * `logged` time (written by version 1.3) gets the current time and is deleted 30 days later. The highest n is
+     * kept in `<log>.last` first, so the numbers keep growing even when the log becomes empty.
+     */
+    private fun prune(log: File) {
+        if (!Files.exists(log.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        val text = Files.newByteChannel(log.toPath(), setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { ch ->
+            String(Channels.newInputStream(ch).readAllBytes(), Charsets.UTF_8)
+        }
+        val all = entries(log)
+        val now = now()
+        val oldest = now.minus(RETENTION)
+        var changed = all.size != text.split('\n').count { it.isNotBlank() } // damaged lines go
+        val keep = ArrayList<JSONObject>()
+        for (e in all) {
+            val logged = try {
+                Instant.parse(e.optString("logged"))
+            } catch (_: Exception) {
+                null
+            }
+            if (logged == null) {
+                e.put("logged", now.toString())
+                changed = true
+            } else if (logged.isBefore(oldest)) {
+                changed = true
+                continue
+            }
+            keep.add(e)
+        }
+        if (!changed) return
+        val last = last(log, all)
+        if (last > 0) replace(lastFile(log), last.toString() + "\n")
+        replace(log, keep.joinToString("") { it.toString() + "\n" })
+    }
+
+    /** Writes [file] anew: a new file (mode 600), synced, moved over the old one at once (a link is replaced, not followed). */
+    private fun replace(file: File, text: String) {
+        val tmp = File(file.parentFile, "." + file.name + "." + System.nanoTime())
+        val options = setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, StandardOpenOption.SYNC, LinkOption.NOFOLLOW_LINKS)
+        val channel = try {
+            Files.newByteChannel(tmp.toPath(), options, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+        } catch (_: UnsupportedOperationException) {
+            Files.newByteChannel(tmp.toPath(), options)
+        }
+        try {
+            channel.use { ch ->
+                val buffer = ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8))
+                while (buffer.hasRemaining()) ch.write(buffer)
+            }
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            Files.deleteIfExists(tmp.toPath())
+        }
     }
 
     // ------------------------------------------------------------------ HTTP
@@ -228,10 +350,17 @@ class Bridge(
         ex.responseBody.use { it.write(bytes) }
     }
 
-    private companion object {
-        const val THREADS = 8
-        const val REQUEST_SECONDS = 10
-        const val RESPONSE_SECONDS = 600
-        const val MAX_BODY = 65536
+    companion object {
+        /** How long the logs keep an entry: the deletion period of the business terms (clause 3.3). */
+        @JvmField
+        val RETENTION: Duration = Duration.ofDays(30)
+
+        private const val THREADS = 8
+        private const val IDLE_SECONDS = 30L
+        private const val STOP_SECONDS = 1
+        private val THREAD_NUMBER = AtomicInteger()
+        private const val REQUEST_SECONDS = 10
+        private const val RESPONSE_SECONDS = 600
+        private const val MAX_BODY = 65536
     }
 }

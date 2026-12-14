@@ -15,7 +15,7 @@ import java.util.UUID
  * plus an inbox of events other clients posted as boxes signed by their identity. The client merges the inbox into
  * the list and writes it back with compare-and-set; the merged events go in the same call. The list is the same JSON
  * the web writes (see list.js for its parts: out, in, req, sent, inv, fps, mig, ab, tg, ob, ol, abv, pb, pbr, pbx,
- * dlg, dlr, dla, rk, rtd, oid).
+ * dlg, dlr, dla, rk, rtd, oxk; oid the earlier form of oxk, see retire/dropSeeds).
  */
 object Lists {
     val PARTS = listOf("out", "in", "req", "sent", "inv")
@@ -31,7 +31,7 @@ object Lists {
     fun parse(data: ByteArray): JSONObject = JSONObject(String(data, Charsets.UTF_8))
 
     private fun normalized(list: JSONObject): JSONObject {
-        for (part in PARTS + listOf("pb", "pbr", "pbx", "dlg", "dlr", "dla", "oid", "sbw")) if (list.opt(part) !is JSONArray) list.put(part, JSONArray())
+        for (part in PARTS + listOf("pb", "pbr", "pbx", "dlg", "dlr", "dla", "oxk", "sbw")) if (list.opt(part) !is JSONArray) list.put(part, JSONArray())
         if (list.opt("fps") !is JSONObject) list.put("fps", JSONObject())
         return list
     }
@@ -99,12 +99,53 @@ object Lists {
 
     private val earlier = HashMap<String, Identity>()
 
-    /** My identities: the current one first, then the earlier ones of the list. */
-    fun myIdentities(list: JSONObject?, base: Identity): List<Identity> {
-        val out = mutableListOf(base)
-        for (seed in Json.strings(list?.optJSONArray("oid"))) out.add(synchronized(earlier) { earlier.getOrPut(seed) { Identity.fromSeed(B64.dec(seed)) } })
+    // My earlier identities (§7.11, a key change), as the web's oldkeys.js: oxk [{x, b}] holds each one's X-Wing private
+    // key (Identity.decryptionKey()) and public bundle, base64: enough to open boxes made for it, not to sign. oid
+    // [seed] is the earlier form (whole seeds): still read; every write turns it into oxk and drops the seeds, since
+    // whoever opens the list (also a proxy key) must not get a key that signs (security review of the local proxy, P1).
+
+    /** {x, b} of an identity (a full or a decrypt-only one). */
+    fun retiredEntry(identity: Identity): JSONObject =
+        JSONObject().put("x", B64.enc(identity.decryptionKey())).put("b", B64.enc(identity.bundle().encoded()))
+
+    /** Adds an identity being retired (a key change) to oxk, unless it is there. */
+    fun retire(list: JSONObject, identity: Identity): JSONObject {
+        val entry = retiredEntry(identity)
+        val oxk = list.optJSONArray("oxk") ?: JSONArray().also { list.put("oxk", it) }
+        if (Json.objects(oxk).none { it.optString("b") == entry.getString("b") }) oxk.put(entry)
+        return list
+    }
+
+    /** Turns seeds of the earlier form (oid) into oxk entries and drops them; true if the list changed. */
+    fun dropSeeds(list: JSONObject): Boolean {
+        if (!list.has("oid")) return false
+        for (seed in Json.strings(list.optJSONArray("oid"))) retire(list, Identity.fromSeed(B64.dec(seed)))
+        list.remove("oid")
+        return true
+    }
+
+    /** True if the list still holds seeds of the earlier form. */
+    fun hasSeeds(list: JSONObject?): Boolean = (list?.optJSONArray("oid")?.length() ?: 0) > 0
+
+    /** The list's earlier identities: decrypt-only ones from oxk, full ones from seeds of the earlier form (oid). */
+    fun earlierIdentities(list: JSONObject?): List<Identity> {
+        val out = mutableListOf<Identity>()
+        for (e in Json.objects(list?.optJSONArray("oxk"))) {
+            val x = e.opt("x") as? String ?: continue
+            val b = e.opt("b") as? String ?: continue
+            val id = try {
+                synchronized(earlier) { earlier.getOrPut("x:$x:$b") { Identity.decryptOnly(B64.dec(x), Identity.PublicBundle(B64.dec(b))) } }
+            } catch (ex: Exception) {
+                null // a damaged entry opens nothing
+            }
+            if (id != null) out.add(id)
+        }
+        for (seed in Json.strings(list?.optJSONArray("oid"))) out.add(synchronized(earlier) { earlier.getOrPut("s:$seed") { Identity.fromSeed(B64.dec(seed)) } })
         return out
     }
+
+    /** My identities: the current one first, then the earlier ones of the list. */
+    fun myIdentities(list: JSONObject?, base: Identity): List<Identity> = listOf(base) + earlierIdentities(list)
 
     class OpenedBox(val opened: Box.Opened, val fp: ByteArray, val identity: Identity)
 
@@ -539,6 +580,7 @@ object Lists {
             // only this account's: a delegate posts for the account it acts for, and for itself
             val pending = synchronized(sentEvents) { sentEvents.filter { it.owner == c.userId } }
             keepSent(list, pending)
+            dropSeeds(list) // no identity seeds in the list (oxk instead, proxy review P1)
             val w = c.v2("list/put", JSONObject().put("data", sealList(c, list)).put("version", r.optLong("version", 0)).put("applied", Json.array(applied)))
             val rc = w.optInt("rc", -1)
             if (rc == 0) {
@@ -557,7 +599,7 @@ object Lists {
         val inbox = r.optJSONArray("inbox")
         if (inbox == null || inbox.length() == 0) {
             val list = openList(c, r)
-            if (!needsBooks(list)) return list
+            if (!needsBooks(list) && !hasSeeds(list)) return list
         }
         if (readOnly(c)) {
             // merged here for reading; the inbox stays for the owner and those who may write

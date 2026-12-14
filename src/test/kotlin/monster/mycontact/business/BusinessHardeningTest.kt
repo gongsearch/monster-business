@@ -366,6 +366,100 @@ class BusinessHardeningTest {
         }
     }
 
+    /**
+     * The logs keep an entry 30 days after it was logged (business terms, clause 3.3): older ones are deleted on start,
+     * when read and after each pull; the numbers n keep growing.
+     */
+    @Test
+    fun bridgeLogsPruned() {
+        val dir = Files.createTempDirectory("bridge").toFile()
+        val token = B64.url(bytes(32))
+        val state = File(dir, "state").also { FileMarks.privateDirectory(it) }
+        var now = java.time.Instant.parse("2027-02-01T12:00:00Z")
+        val log = File(state, "withdrawn.jsonl")
+        log.writeText(
+            """{"userId":"a","kind":"m","id":"m1","reason":"replaced","address":"old@example.org","at":"2026-12-31T11:00:00Z","n":1,"logged":"2026-12-31T11:00:00Z"}""" + "\n" +
+                """{"userId":"a","kind":"m","id":"m2","reason":"removed","at":"2027-01-31T12:00:00Z","n":2,"logged":"2027-01-31T12:00:00Z"}""" + "\n" +
+                // written by version 1.3, without "logged": kept 30 days from now
+                """{"userId":"b","kind":"n","id":"g","reason":"removed","at":"2026-12-13T10:00:00Z","n":3}""" + "\n{broken\n")
+        val bridge = Bridge("mcm_xxxxxxxxxxxx." + B64.url(bytes(32)), "http://127.0.0.1:9", token, state).also { it.now = { now } }
+        val http = bridge.start("127.0.0.1", 0)
+        try {
+            // pruned on start: the old address is gone from the file, the damaged line too
+            assertTrue(!log.readText().contains("old@example.org"))
+            assertTrue(!log.readText().contains("broken"))
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(log.toPath())))
+            val body = get(http.address.port, "/withdrawn?after=0", token).second!!
+            assertEquals(listOf(2L, 3L), Json.objects(body.getJSONArray("entries")).map { it.getLong("n") })
+            assertEquals("2027-02-01T12:00:00Z", Json.objects(body.getJSONArray("entries"))[1].getString("logged"))
+            assertEquals(3, body.getInt("last"))
+
+            // 31 days later, when read: all gone, but last stays 3
+            now = now.plus(java.time.Duration.ofDays(31))
+            val later = get(http.address.port, "/withdrawn?after=0", token).second!!
+            assertEquals(0, later.getJSONArray("entries").length())
+            assertEquals(3, later.getInt("last"))
+            assertEquals("", log.readText())
+            assertEquals("3", File(state, "withdrawn.last").readText().trim())
+            assertEquals(0, get(http.address.port, "/removed?after=0", token).second!!.getInt("last"))
+        } finally {
+            bridge.stop()
+            dir.deleteRecursively()
+        }
+    }
+
+    /** After a pull, new entries go on from the highest n given before, and old ones are deleted. */
+    @Test
+    fun bridgePullAfterPrune() {
+        val dir = Files.createTempDirectory("bridge").toFile()
+        val state = File(dir, "state").also { FileMarks.privateDirectory(it) }
+        val log = File(state, "removed.jsonl")
+        log.writeText("""{"userId":"x","ref":"OLD-1","at":"2026-10-01T10:00:00Z","n":7,"logged":"2026-10-01T10:00:00Z"}""" + "\n")
+        File(state, "removed.last").writeText("9\n")
+        val s = stand()
+        val server = serve(s)
+        try {
+            val bridge = Bridge(v.getJSONObject("scenario").getString("apiKey"), "http://127.0.0.1:${server.address.port}", B64.url(bytes(32)), state)
+            bridge.pull()
+            val lines = log.readLines().filter { it.isNotBlank() }.map { JSONObject(it) }
+            assertEquals(listOf("K-1002"), lines.map { it.getString("ref") })
+            assertEquals(10L, lines[0].getLong("n"))
+            assertTrue(lines[0].has("logged"))
+            assertEquals("10", File(state, "removed.last").readText().trim())
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    /** stop() ends the bridge's threads; they are daemon threads, so a bridge never keeps the program running. */
+    @Test
+    fun bridgeStopEndsThreads() {
+        fun bridgeThreads() = Thread.getAllStackTraces().keys.filter { it.name.startsWith("monster-business-bridge-") && it.isAlive }.toSet()
+        val dir = Files.createTempDirectory("bridge").toFile()
+        val token = B64.url(bytes(32))
+        val before = bridgeThreads()
+        val bridge = Bridge("mcm_xxxxxxxxxxxx." + B64.url(bytes(32)), "http://127.0.0.1:9", token, File(dir, "state"))
+        try {
+            repeat(3) {
+                val http = bridge.start("127.0.0.1", 0)
+                assertEquals(200, get(http.address.port, "/removed?after=0", token).first)
+                bridge.stop()
+            }
+            val http = bridge.start("127.0.0.1", 0)
+            assertEquals(200, get(http.address.port, "/health", token).first)
+            val mine = bridgeThreads() - before
+            assertTrue(mine.isNotEmpty())
+            assertTrue(mine.all { it.isDaemon })
+            bridge.stop()
+            for (t in bridgeThreads() - before) t.join(5000)
+            assertEquals(emptySet<Thread>(), bridgeThreads() - before)
+        } finally {
+            bridge.stop()
+            dir.deleteRecursively()
+        }
+    }
+
     /** The stand-in over HTTP on 127.0.0.1 (the bridge takes a server address). */
     private fun serve(s: Stand): com.sun.net.httpserver.HttpServer {
         val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)

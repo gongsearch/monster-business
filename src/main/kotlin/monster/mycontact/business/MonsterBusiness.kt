@@ -179,7 +179,7 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
     }
 
     companion object {
-        const val VERSION = "1.3.1"
+        const val VERSION = "1.4.0"
         const val SERVER = "https://mycontact.monster"
         private const val TAG = "monster-business"
         private val KEY = Regex("^mcm_([A-Za-z0-9_-]{8,24})\\.([A-Za-z0-9_-]{43})$")

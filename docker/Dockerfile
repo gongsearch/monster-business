@@ -1,6 +1,8 @@
 # The monster-business bridge: serves a company's decrypted customer data as plain JSON on its own network
 # (README.md, "Docker: the bridge"). Built by build.sh from the command-line jar.
-FROM eclipse-temurin:21-jre-alpine
+# eclipse-temurin:21-jre-alpine, pinned by digest (the multi-platform index); to update:
+#   docker buildx imagetools inspect eclipse-temurin:21-jre-alpine   (the Digest line)
+FROM eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
 
 LABEL org.opencontainers.image.title="monster-business bridge" \
       org.opencontainers.image.licenses="MIT" \

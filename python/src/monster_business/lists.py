@@ -14,11 +14,32 @@ from .http import ApiError
 
 log = logging.getLogger("monster_business")
 
-PARTS = ("out", "in", "req", "sent", "inv", "pb", "pbr", "pbx", "dlg", "dlr", "dla", "oid", "sbw")
+PARTS = ("out", "in", "req", "sent", "inv", "pb", "pbr", "pbx", "dlg", "dlr", "dla", "oxk", "sbw")
 EVENT_MAX_AGE = 180 * 86400000
 EVENTS_KEPT = 1000
 _CHANGED = 5
 _DR_ID = re.compile(r"[A-Za-z0-9_-]{12,32}")
+
+
+def drop_seeds(lst: dict) -> bool:
+    """Turns earlier identity seeds (oid, the earlier form) into oxk entries {x: X-Wing private key, b: bundle} and
+    drops them, so nobody who opens the list can sign with a retired identity (PROTOCOL.md §5); True if it changed."""
+    if "oid" not in lst:
+        return False
+    oxk = lst["oxk"] if isinstance(lst.get("oxk"), list) else []
+    for seed in lst.get("oid") or []:
+        if not isinstance(seed, str):
+            continue
+        try:
+            identity = Identity(unb64(seed))
+        except ValueError:
+            continue
+        entry = {"x": b64(identity.decryption_key()), "b": b64(identity.bundle)}
+        if not any(isinstance(e, dict) and e.get("b") == entry["b"] for e in oxk):
+            oxk.append(entry)
+    lst["oxk"] = oxk
+    del lst["oid"]
+    return True
 
 
 def now_ms() -> int:
@@ -102,7 +123,7 @@ class Lists:
         r = self.t.post("/api/v2/list/get", {})
         if not r.get("inbox"):
             lst = self._open(r)
-            if not self._needs_books(lst):
+            if not self._needs_books(lst) and not lst.get("oid"):
                 return lst
         return self.update(None)
 
@@ -110,6 +131,12 @@ class Lists:
 
     def _identities(self, lst: dict | None) -> list:
         out = [self.me]
+        for e in (lst or {}).get("oxk") or []:
+            if isinstance(e, dict) and isinstance(e.get("x"), str) and isinstance(e.get("b"), str):
+                try:
+                    out.append(Identity.decrypt_only(unb64(e["x"]), unb64(e["b"])))
+                except (ValueError, SecurityError):
+                    continue
         for seed in (lst or {}).get("oid") or []:
             if isinstance(seed, str):
                 try:
@@ -308,6 +335,7 @@ class Lists:
             if change is not None:
                 change(lst)
             self._normalize_books(lst)
+            drop_seeds(lst)  # no identity seeds in the list (oxk instead)
             lst["lv"] = (lst.get("lv") if isinstance(lst.get("lv"), int) else 0) + 1
             data = b64(aead_seal(self._key, to_json(lst), self._aad))
             w = self.t.post("/api/v2/list/put", {"data": data, "version": r.get("version", 0), "applied": applied})
