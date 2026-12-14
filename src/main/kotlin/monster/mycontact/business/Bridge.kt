@@ -48,6 +48,14 @@ class Bridge(
     private var last: JSONObject? = null
     private val lock = Any()
 
+    /**
+     * Called after each pull (POST /pull, the first GET /customers, or [pull]) with its result, once the removals and
+     * withdrawn values are in their logs; for a program that runs the bridge inside itself (monster-proxy's company
+     * mode). An exception it throws is reported and does not change the pull's answer.
+     */
+    @Volatile
+    var onPull: ((Pull) -> Unit)? = null
+
     fun start(host: String, port: Int): HttpServer {
         require(token.length >= 32) { "MONSTER_BRIDGE_TOKEN must have at least 32 characters" }
         FileMarks.privateDirectory(state)
@@ -120,8 +128,11 @@ class Bridge(
      * removals to the customers and saves the state for withdrawn values: nothing is confirmed before it is safe here.
      * A removal that is not confirmed comes again with the next pull and is not logged twice; withdrawn values come
      * again (and are logged again, with that pull's time) only if the state could not be saved.
+     *
+     * The same as POST /pull, for a program that runs the bridge inside itself; the server's errors come as
+     * ApiException, an unreachable server as IOException. Works also without [start] (no HTTP).
      */
-    private fun pull(): JSONObject = withClient { c ->
+    fun pull(): JSONObject = withClient { c ->
         val pull = c.pull(false)
         val result = pull.toJson()
         append(removedLog, pull.removed.map { it.toJson() }) { e -> e.optString("userId") + "\u0000" + e.optString("at") + "\u0000" + e.optString("ref") }
@@ -136,6 +147,13 @@ class Bridge(
             System.err.println("monster-business bridge: not confirmed yet: " + (e.message ?: e.toString()))
         }
         last = result
+        onPull?.let { listener ->
+            try {
+                listener(pull)
+            } catch (e: Exception) {
+                System.err.println("monster-business bridge: onPull: " + (e.message ?: e.toString()))
+            }
+        }
         result
     }
 

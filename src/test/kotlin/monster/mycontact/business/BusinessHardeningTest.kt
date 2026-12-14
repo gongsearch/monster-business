@@ -329,6 +329,67 @@ class BusinessHardeningTest {
         }
     }
 
+    /** A program that runs the bridge inside itself pulls through it (logs first) and hears of every pull (onPull). */
+    @Test
+    fun bridgePullForEmbedding() {
+        val dir = Files.createTempDirectory("bridge").toFile()
+        val token = B64.url(bytes(32))
+        val state = File(dir, "state")
+        val s = stand()
+        val server = serve(s)
+        try {
+            val bridge = Bridge(v.getJSONObject("scenario").getString("apiKey"), "http://127.0.0.1:${server.address.port}", token, state)
+            val heard = ArrayList<Pull>()
+            bridge.onPull = { heard.add(it) }
+            val result = bridge.pull() // without start(): no HTTP of its own
+            assertEquals(1, heard.size)
+            assertEquals(result.toString(), heard[0].toJson().toString())
+            assertEquals(listOf("K-1002"), refs(result))
+            // the removal went into the log before it was confirmed, as with POST /pull
+            assertTrue(File(state, "removed.jsonl").readText().contains("K-1002"))
+
+            // through HTTP too; a listener that fails does not change the answer
+            bridge.onPull = { throw IllegalStateException("broken listener") }
+            val http = bridge.start("127.0.0.1", 0)
+            try {
+                val c = URI.create("http://127.0.0.1:${http.address.port}/pull").toURL().openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.setRequestProperty("Authorization", "Bearer $token")
+                assertEquals(200, c.responseCode)
+                assertEquals(result.getJSONArray("customers").length(), JSONObject(c.inputStream.use { String(it.readAllBytes()) }).getJSONArray("customers").length())
+            } finally {
+                http.stop(0)
+            }
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    /** The stand-in over HTTP on 127.0.0.1 (the bridge takes a server address). */
+    private fun serve(s: Stand): com.sun.net.httpserver.HttpServer {
+        val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        http.createContext("/") { ex ->
+            try {
+                val (status, bytes) = try {
+                    if (ex.requestMethod == "GET") 200 to s.get(ex.requestURI.path)
+                    else {
+                        val body = ex.requestBody.use { String(it.readAllBytes()) }
+                        200 to s.post(ex.requestURI.path, if (body.isBlank()) JSONObject() else JSONObject(body)).toString().toByteArray()
+                    }
+                } catch (e: ApiException) {
+                    e.status to JSONObject().put("error", e.code ?: "x").toString().toByteArray()
+                }
+                ex.sendResponseHeaders(status, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            } finally {
+                ex.close()
+            }
+        }
+        http.start()
+        return http
+    }
+
     private fun get(port: Int, path: String, token: String): Pair<Int, JSONObject?> {
         val c = URI.create("http://127.0.0.1:$port$path").toURL().openConnection() as HttpURLConnection
         c.setRequestProperty("Authorization", "Bearer $token")
