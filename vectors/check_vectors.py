@@ -561,7 +561,7 @@ def check_scenario(v: dict):
 def card_state(card: dict) -> dict:
     """What a pull keeps of a card: entry ids, name-part letters, the addresses of al: 1 mail entries."""
     st = {}
-    for kind in ("m", "p", "a", "e"):
+    for kind in ("m", "p", "a", "e", "sm", "im", "ba", "pa"):
         ids = set()
         for x in card.get(kind) or []:
             if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]:
@@ -600,7 +600,7 @@ def withdrawn_values(previous, result: dict):
         nxt[user] = now = card_state(card)
         if previous is None or old is None:
             continue
-        for kind in ("m", "p", "a", "e"):
+        for kind in ("m", "p", "a", "e", "sm", "im", "ba", "pa"):
             for i in sorted(old.get(kind, [])):
                 if i not in now.get(kind, []):
                     out.append({"userId": user, "kind": kind, "id": i, "reason": "removed", "at": result["at"]})

@@ -1172,6 +1172,101 @@
             ]
           }
         }
+      },
+      {
+        "name": "newer lists",
+        "why": "a social media profile (s2) and a bank account (b1) were taken out of the company's view; the messenger and the payment handle stay",
+        "previous": {
+          "cust-10": {
+            "sm": [
+              "s1",
+              "s2"
+            ],
+            "im": [
+              "i1"
+            ],
+            "ba": [
+              "b1"
+            ],
+            "pa": [
+              "p1"
+            ],
+            "n": [
+              "g"
+            ]
+          }
+        },
+        "current": {
+          "at": "2026-12-13T12:00:00.000Z",
+          "customers": [
+            {
+              "userId": "cust-10",
+              "since": "2026-12-01T08:00:00Z",
+              "request": "rq_withdrawn",
+              "ref": "K-cust-10",
+              "fields": [],
+              "contact": {
+                "n": {
+                  "g": "Kim"
+                },
+                "sm": [
+                  {
+                    "id": "s1",
+                    "t": "Mastodon",
+                    "u": "@kim@social.example"
+                  }
+                ],
+                "im": [
+                  {
+                    "id": "i1",
+                    "t": "Signal",
+                    "h": "+49 171 9999999"
+                  }
+                ],
+                "pa": [
+                  {
+                    "id": "p1",
+                    "t": "PayPal",
+                    "v": "kim"
+                  }
+                ]
+              }
+            }
+          ],
+          "removed": []
+        },
+        "expect": [
+          {
+            "userId": "cust-10",
+            "kind": "sm",
+            "id": "s2",
+            "reason": "removed",
+            "at": "2026-12-13T12:00:00.000Z"
+          },
+          {
+            "userId": "cust-10",
+            "kind": "ba",
+            "id": "b1",
+            "reason": "removed",
+            "at": "2026-12-13T12:00:00.000Z"
+          }
+        ],
+        "next": {
+          "cust-10": {
+            "sm": [
+              "s1"
+            ],
+            "im": [
+              "i1"
+            ],
+            "pa": [
+              "p1"
+            ],
+            "n": [
+              "g"
+            ]
+          }
+        }
       }
     ]
   }

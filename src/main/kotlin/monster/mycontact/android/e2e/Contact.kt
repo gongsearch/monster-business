@@ -19,13 +19,24 @@ object Contact {
     const val VIEW_FORMAT = 1
     private val SITE_TYPES = setOf("Headquarters", "Branch")
     private val ROLES = setOf("General", "Sales", "Support", "Billing", "Purchasing", "Press", "Management", "HR", "Technical", "Custom")
-    private val EVENT_TYPES = setOf("Birthday")
+    private val EVENT_TYPES = setOf("Birthday", "Anniversary", "Custom")
+    /** The types of the lists added 2026-12-14 (docs/profile-fields-draft.md §1). */
+    val SOCIAL_TYPES = listOf("Mastodon", "Bluesky", "LinkedIn", "Xing", "Instagram", "Facebook", "X", "TikTok", "YouTube", "GitHub", "Custom")
+    val MESSENGER_TYPES = listOf("Signal", "WhatsApp", "Telegram", "Threema", "Matrix", "XMPP", "Custom")
+    val BANK_TYPES = listOf("Home", "Work", "Custom")
+    val PAYMENT_TYPES = listOf("PayPal", "Lightning", "Custom")
+    val DATE_TYPES = listOf("Birthday", "Anniversary", "Custom")
+    private val IBAN = Regex("^[A-Z]{2}[0-9]{2}[A-Z0-9]+$")
+    private val BIC = Regex("^[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}([A-Z0-9]{3})?$")
+    private val PAYPAL_NAME = Regex("^[A-Za-z0-9._-]{1,64}$")
+    private val PAYPAL_LINK = Regex("^(?:https://)?(?:www\\.)?paypal\\.me/([^/?#\\s]*)$", RegexOption.IGNORE_CASE)
     private val ID = Regex("^[A-Za-z0-9_-]{1,22}$")
     private val UUID_RE = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", RegexOption.IGNORE_CASE)
     private val TIME = Regex("^([01][0-9]|2[0-3]):[0-5][0-9]$|^24:00$")
     private val DATE = Regex("^(\\d{4}|-)-(\\d{2})-(\\d{2})$")
-    private val MAIL = Regex("^(?=[a-zA-Z0-9@._%+-]{6,254}$)[a-zA-Z0-9._%+-]{1,64}@(?:[a-zA-Z0-9-]{1,63}\\.){1,8}[a-zA-Z]{2,63}$")
-    private val URL = Regex("^[(http(s)?):/(www.)?a-zA-Z0-9@:%._+~#=]{2,256}\\.[a-z]{2,24}\\b([-a-zA-Z0-9@:%_+.~#?&/=]*)$")
+    val MAIL = Regex("^(?=[a-zA-Z0-9@._%+-]{6,254}$)[a-zA-Z0-9._%+-]{1,64}@(?:[a-zA-Z0-9-]{1,63}\\.){1,8}[a-zA-Z]{2,63}$")
+    /** A web address: optional http(s)://, host name labels of letters, digits and hyphens (not at either end; punycode ok), port, path (as the web's contact.js). */
+    val URL = Regex("^(?:https?://)?(?:[a-z0-9._%+~-]+(?::[a-z0-9._%+~-]*)?@)?(?:[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?\\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})(?::\\d{1,5})?(?:[/?#][-a-z0-9@:%_+.~#?&/=]*)?$", RegexOption.IGNORE_CASE)
 
     /** Entry lists: key → the text fields of their entries (besides l, t, id, g). */
     val LISTS: Map<String, List<String>> = linkedMapOf(
@@ -36,8 +47,14 @@ object Contact {
         "w" to listOf("u"),
         "e" to listOf("d"),
         "cp" to listOf("nm", "p", "m"),
+        "sm" to listOf("u"),
+        "im" to listOf("h"),
+        "ba" to listOf("ib", "bi", "ho", "bn"),
+        "pa" to listOf("v"),
     )
-    private val NAME_FIELDS = listOf("f", "g", "m", "p", "s", "c", "lf")
+    private val NAME_FIELDS = listOf("f", "g", "m", "p", "s", "c", "lf", "nn", "pg", "pf")
+    /** Name fields of a private person only: nickname and phonetic name. */
+    private val PERSON_EXTRA = listOf("nn", "pg", "pf")
 
     /** The name types a data request can ask for (a request group's record field bn lists the chosen ones, B4). */
     val NAME_TYPES = listOf("name", "company")
@@ -55,6 +72,12 @@ object Contact {
 
     private fun blank(v: Any?) = Json.blank(v)
 
+    // JavaScript's \s: Unicode white space too
+    private const val JS_SPACE = "\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff"
+    private val JS_SPACES = Regex("[$JS_SPACE]+")
+    private val IBAN_NOISE = Regex("[$JS_SPACE-]")
+    private val BIC_NOISE = Regex("[$JS_SPACE]")
+
     /** Text without markup, whitespace collapsed (as Jsoup's text() on the server). */
     fun cleanText(value: Any?): String? {
         if (value == null || value == JSONObject.NULL) return null
@@ -66,8 +89,7 @@ object Contact {
                 String(Character.toChars(code))
             } else ENTITIES[e.lowercase()] ?: m.value
         }
-        // JavaScript's \s: Unicode white space too
-        return s.replace(Regex("[\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+"), " ").trim()
+        return s.replace(JS_SPACES, " ").trim()
     }
 
     /** An international phone number; throws IllegalArgumentException if it is not one. */
@@ -129,7 +151,8 @@ object Contact {
             put(e, f, if (list == "e") v.toString().trim() else cleanText(v))
         }
         if (list == "a" && raw?.opt("h") != null && raw.opt("h") != JSONObject.NULL) e.put("h", cleanHours(raw.opt("h")))
-        if (list == "m" || list == "a" || list == "e") Verify.cleanVf(raw?.opt("vf"))?.let { e.put("vf", it) } // attestations (§7.13)
+        // attestations (§7.13); dates keep them on the birthday only
+        if (list == "m" || list == "a" || (list == "e" && e.opt("t") == "Birthday")) Verify.cleanVf(raw?.opt("vf"))?.let { e.put("vf", it) }
         // individual addresses at a proved catch-all domain (docs/alias-mail-draft.md §2)
         if (list == "m") Alias.domainOf(raw)?.let { e.put("al", JSONObject().put("d", it)) }
         return e
@@ -196,8 +219,9 @@ object Contact {
         for (a in Json.objects(p.optJSONArray("a"))) if (a.has("ge") && !Geo.valid(a.optString("ge"))) return false
         filter(p, "e") { !blank(it.opt("d")) }
         val events = Json.objects(p.optJSONArray("e"))
-        if (events.size > 1) return false
-        for (e in events) if (e.opt("t") !in EVENT_TYPES || !validDate(Json.str(e, "d"))) return false
+        if (events.size > 10 || events.count { it.opt("t") == "Birthday" } > 1) return false
+        for (e in events) if (e.opt("t") !in EVENT_TYPES || !validDate(Json.str(e, "d")) || !labelOk(e)) return false
+        if (!validNewLists(p)) return false
         filter(p, "cp") { !(blank(it.opt("nm")) && blank(it.opt("p")) && blank(it.opt("m"))) }
         for (c in Json.objects(p.optJSONArray("cp"))) {
             if (c.opt("t") !in ROLES) return false
@@ -207,6 +231,87 @@ object Contact {
         }
         for (ph in Json.objects(p.optJSONArray("p"))) if (!validPhone(Json.str(ph, "n"))) return false
         for (ph in Json.objects(p.optJSONArray("p"))) ph.put("n", formatPhone(Json.str(ph, "n")))
+        return true
+    }
+
+    /** A label: at most 64 characters, required for Custom. */
+    private fun labelOk(e: JSONObject): Boolean {
+        val l = Json.str(e, "l")
+        if (l != null && l.length > 64) return false
+        return e.opt("t") != "Custom" || !blank(l)
+    }
+
+    private fun typed(e: JSONObject, types: List<String>) = e.opt("t") in types && labelOk(e)
+
+    private fun tooLong(e: JSONObject, key: String, max: Int) = (Json.str(e, key)?.length ?: 0) > max
+
+    /** An IBAN as stored: upper case, without spaces and hyphens. */
+    fun normalizeIban(v: String?): String = (v ?: "").uppercase().replace(IBAN_NOISE, "")
+
+    /** A BIC as stored: upper case without spaces. */
+    fun normalizeBic(v: String?): String = (v ?: "").uppercase().replace(BIC_NOISE, "")
+
+    /** ISO 13616: length, pattern and check digits (of a normalised IBAN). */
+    fun validIban(ib: String): Boolean {
+        if (ib.length !in 15..34 || !IBAN.matches(ib)) return false
+        var rest = 0
+        for (ch in ib.substring(4) + ib.substring(0, 4)) {
+            val digits = if (ch.isDigit()) ch.toString() else (ch - 'A' + 10).toString()
+            for (d in digits) rest = (rest * 10 + (d - '0')) % 97
+        }
+        return rest == 1
+    }
+
+    fun validBic(bi: String): Boolean = BIC.matches(bi)
+
+    /** The IBAN in groups of four, as shown. */
+    fun ibanGroups(ib: String?): String = normalizeIban(ib).chunked(4).joinToString(" ")
+
+    /** A PayPal handle as stored (the bare name), or null if it is neither a name nor a paypal.me link. */
+    fun paypalName(v: String?): String? {
+        val s = (v ?: "").trim()
+        val name = PAYPAL_LINK.find(s)?.groupValues?.get(1) ?: s
+        return name.takeIf { PAYPAL_NAME.matches(it) }
+    }
+
+    /** A Lightning address as stored (lower case), or null. */
+    fun lightningAddress(v: String?): String? {
+        val s = (v ?: "").trim()
+        return if (MAIL.matches(s)) s.lowercase() else null
+    }
+
+    /** The checks of social media, messengers, bank accounts and payment handles (docs/profile-fields-draft.md §1). */
+    private fun validNewLists(p: JSONObject): Boolean {
+        filter(p, "sm") { !blank(it.opt("u")) }
+        for (e in Json.objects(p.optJSONArray("sm"))) {
+            val u = e.getString("u").trim()
+            if (u.length > 200 || u.contains(' ') || !typed(e, SOCIAL_TYPES)) return false // cleanText made all white space a space
+        }
+        filter(p, "im") { !blank(it.opt("h")) }
+        for (e in Json.objects(p.optJSONArray("im"))) if (tooLong(e, "h", 100) || !typed(e, MESSENGER_TYPES)) return false
+        filter(p, "ba") { !(blank(it.opt("ib")) && blank(it.opt("bi")) && blank(it.opt("ho")) && blank(it.opt("bn"))) }
+        for (e in Json.objects(p.optJSONArray("ba"))) {
+            val ib = normalizeIban(Json.str(e, "ib"))
+            if (!validIban(ib)) return false
+            e.put("ib", ib)
+            if (!blank(e.opt("bi"))) {
+                val bi = normalizeBic(Json.str(e, "bi"))
+                if (!validBic(bi)) return false
+                e.put("bi", bi)
+            }
+            if (tooLong(e, "ho", 100) || tooLong(e, "bn", 100) || !typed(e, BANK_TYPES)) return false
+        }
+        filter(p, "pa") { !blank(it.opt("v")) }
+        for (e in Json.objects(p.optJSONArray("pa"))) {
+            if (!typed(e, PAYMENT_TYPES)) return false
+            when (e.opt("t")) {
+                "PayPal" -> e.put("v", paypalName(Json.str(e, "v")) ?: return false)
+                "Lightning" -> e.put("v", lightningAddress(Json.str(e, "v")) ?: return false)
+                else -> if (tooLong(e, "v", 200)) return false
+            }
+        }
+        val n = p.optJSONObject("n")
+        for (f in PERSON_EXTRA) if (tooLong(n ?: JSONObject(), f, 64)) return false
         return true
     }
 
@@ -222,7 +327,7 @@ object Contact {
     fun normalize(p: JSONObject): JSONObject {
         val n = p.optJSONObject("n") ?: JSONObject().also { p.put("n", it) }
         if (isBusiness(p)) {
-            for (f in PERSON) n.remove(f)
+            for (f in PERSON + PERSON_EXTRA) n.remove(f)
             p.put("e", JSONArray())
             for (a in Json.objects(p.optJSONArray("a"))) a.optJSONObject("h")?.let { if (hoursEmpty(it)) a.remove("h") }
         } else {
@@ -300,13 +405,15 @@ object Contact {
                 p.put("cp", Json.array(cp))
                 change("name", "converted", personLine(n))
             }
-            for (e in Json.objects(p.optJSONArray("e"))) change("birthday", "lost", e.opt("d"))
+            for (e in Json.objects(p.optJSONArray("e"))) {
+                if (e.opt("t") == "Birthday") change("birthday", "lost", e.opt("d")) else change("date", "lost", e.opt("d"), e.opt("t"), e.opt("l"))
+            }
             val company = Json.objects(p.optJSONArray("o")).map { it.opt("c") }.firstOrNull { !blank(it) }
             if (company != null && blank(n.opt("c"))) {
                 n.put("c", company)
                 change("company", "converted", company)
             }
-            for (f in PERSON) n.remove(f)
+            for (f in PERSON + PERSON_EXTRA) n.remove(f)
             p.put("e", JSONArray())
             p.put("k", BUSINESS)
         } else {

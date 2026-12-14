@@ -103,8 +103,8 @@ object Store {
         return group
     }
 
-    /** A new group with its own view (an empty one until refreshViews renders it). */
-    fun createGroup(c: Ctx, name: String, isDefault: Boolean = false): Group {
+    /** A new group with its own view (an empty one until refreshViews renders it); id: a fixed one (the default group). */
+    fun createGroup(c: Ctx, name: String, isDefault: Boolean = false, id: String? = null): Group {
         var viewId: String? = null
         for (attempt in 0 until 3) {
             val id = UUID.randomUUID().toString()
@@ -115,7 +115,7 @@ object Store {
         }
         if (viewId == null) throw refuse(500)
         // rk: the key was made by a client (keys from before the conversion get replaced, Upkeep)
-        val record = JSONObject().put("u", UUID.randomUUID().toString()).put("n", name).put("p", viewId)
+        val record = JSONObject().put("u", id ?: UUID.randomUUID().toString()).put("n", name).put("p", viewId)
             .put("k", B64.enc(Aead.newKey())).put("kv", 1).put("d", isDefault).put("pm", "inherit").put("rk", 1)
         return try {
             storeGroup(c, Group(record, 0))
@@ -125,14 +125,54 @@ object Store {
         }
     }
 
-    /** The default group, made at the first use of an account (§4.2: the client creates it). */
+    /**
+     * The default group's id (§4.2): a UUID (version 8, RFC 9562 variant) from the first 16 bytes of
+     * SHA-256("monster-default-group:" + user id), as the web's src/e2e/defaultgroup.js (dev/default-group-vectors.json).
+     * Two devices that make the default group at the same time write the same row: the second insert loses.
+     */
+    fun defaultGroupId(userId: String): String {
+        val b = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(("monster-default-group:" + userId.lowercase()).toByteArray(Charsets.UTF_8)).copyOf(16)
+        b[6] = ((b[6].toInt() and 0x0f) or 0x80).toByte()
+        b[8] = ((b[8].toInt() and 0x3f) or 0x80).toByte()
+        val h = b.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return "${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}"
+    }
+
+    /**
+     * Of several groups marked default, the one that keeps the mark: the one with the derived id, else the one with
+     * the most members (connection list out[].g), on a tie the smallest id.
+     */
+    fun keepDefault(defaults: List<Group>, derivedId: String, out: List<JSONObject>): Group? {
+        defaults.firstOrNull { it.record.optString("u") == derivedId }?.let { return it }
+        val members = { g: Group -> out.count { it.optString("g") == g.record.optString("u") } }
+        return defaults.sortedWith(compareByDescending<Group> { members(it) }.thenBy { it.record.optString("u") }).firstOrNull()
+    }
+
+    /**
+     * The default group, made at the first use of an account (§4.2: the client creates it, with the id derived from
+     * the user id). If another device made it at the same time, its insert won: this one's view is gone again
+     * (createGroup), the groups are loaded anew (groups gets the current list) and theirs is returned.
+     */
     fun ensureDefaultGroup(c: Ctx, groups: MutableList<Group>, state: Profile? = null): Group {
         groups.firstOrNull { it.record.optBoolean("d") }?.let { return it }
-        val created = createGroup(c, DEFAULT_GROUP_NAME, true)
-        groups.add(created)
+        val id = defaultGroupId(c.userId)
+        val group = try {
+            createGroup(c, DEFAULT_GROUP_NAME, true, id).also { groups.add(it) }
+        } catch (e: ApiException) {
+            if (e.status != 409) throw e
+            groups.clear()
+            groups.addAll(loadGroups(c))
+            groups.firstOrNull { it.record.optBoolean("d") } ?: run {
+                // the derived id is taken by a group without the mark (not made by this code): it becomes the default
+                val g = groups.firstOrNull { it.record.optString("u") == id } ?: throw e
+                g.record.put("d", true)
+                storeGroup(c, g)
+            }
+        }
         val s = state ?: loadProfile(c)
-        refreshViews(c, s.profile, s.photo, listOf(created))
-        return created
+        refreshViews(c, s.profile, s.photo, listOf(group)) // theirs too: unchanged if they rendered it already
+        return group
     }
 
     fun cleanGroupName(name: Any?): String? {

@@ -514,10 +514,14 @@ the previous one left and reports the difference as `withdrawn`.
 needed to notice a withdrawal, never the card itself:
 
 ```json
-{"m": ["<ids>"], "p": ["<ids>"], "a": ["<ids>"], "e": ["<ids>"], "n": ["<letters>"], "al": {"<id>": "<address>"}}
+{"m": ["<ids>"], "p": ["<ids>"], "a": ["<ids>"], "e": ["<ids>"], "sm": ["<ids>"], "im": ["<ids>"], "ba": ["<ids>"], "pa": ["<ids>"],
+ "n": ["<letters>"], "al": {"<id>": "<address>"}}
 ```
 
-- `m`, `p`, `a`, `e`: the `id`s of the card's entries, only non-empty strings, sorted, without duplicates;
+- `m`, `p`, `a`, `e`, `sm`, `im`, `ba`, `pa`: the `id`s of the card's entries (mail addresses, phone numbers,
+  addresses, dates, social media profiles, messengers, bank accounts, payment handles), only non-empty strings,
+  sorted, without duplicates. A data request cannot ask for the last four, but a customer may show them to the
+  company's group;
 - `n`: the letters of the name parts `g f m p s c` whose value is a non-empty string, in that order;
 - `al`: for each mail entry with `al` the integer 1, a non-empty string `id` and a non-empty string `a`: `id` → `a`
   (the first entry of an id counts). These addresses are kept because a replaced one must be reported;
@@ -532,7 +536,7 @@ A damaged state fails closed: taking it as empty would skip the values withdrawn
    removal covers all of their data), one whose `contact` is null now (unavailable is not withdrawn), and one without a
    fingerprint in the previous state (new). A customer missing from the result reports nothing either.
 3. For the others, compute the fingerprint of the current card and compare with the previous one:
-   - for `m`, `p`, `a`, `e` in this order, each previous id (sorted): missing now →
+   - for `m`, `p`, `a`, `e`, `sm`, `im`, `ba`, `pa` in this order, each previous id (sorted): missing now →
      `{userId, kind: list name, id, reason: "removed", at}`;
    - an id of `m` still there but with an address in the previous `al`: if the current entry's `a` differs from that
      address (a new individual address), → `{userId, kind: "m", id, reason: "replaced", address: the OLD address, at}`;
@@ -706,6 +710,10 @@ The events carry `t` in the year 2100, so the vectors never become too old.
     and written as `oxk`; `Identity.decryptOnly` (Python `Identity.decrypt_only`).
   - **Library 1.5.0:** own contacts carry their address books in `b` (§5.2); list writes drop `ob` entries of
     contacts already carrying `b`. Needed by monster-proxy 0.4.0 (editing own contacts); no change for company clients.
+  - **Library 1.6.0:** the profile's new lists `sm` (social media), `im` (messengers), `ba` (bank accounts), `pa`
+    (payment handles), more dates in `e` and the name fields `nn`, `pg`, `pf` (§8.1: withdrawn values cover the new
+    lists). Unknown lists were ignored before, so older clients keep working without them. monster-proxy 0.5.0 reads
+    and writes them in vCards.
 
 A change that breaks existing clients gets a new version of this document and of the vectors. New event types or
 list fields don't count as breaking: §5.3 and §5.5 already say what to do with unknown ones.

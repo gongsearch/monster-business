@@ -50,8 +50,8 @@ with MonsterBusiness.login(os.environ["MONSTER_API_KEY"], marks=FileMarks("/var/
 - **Withdrawn values (1.3.0):** a customer can take a single value out of what your company sees, or give you a new
   individual mail address. The business terms (clause 3.1) then ask you to delete that value (the old address) within
   the agreed time. A pull returns full cards, so the package compares each pull with the previous one and lists the
-  difference in `pull.withdrawn`: `kind` `m`, `p`, `a`, `e` (by the entry's `id`) or `n` (`id`: the name part's
-  letter), `reason` `removed` or `replaced` (with the old `address`). An unavailable card or a removed customer reports
+  difference in `pull.withdrawn`: `kind` `m`, `p`, `a`, `e`, `sm`, `im`, `ba`, `pa` (by the entry's `id`) or `n`
+  (`id`: the name part's letter), `reason` `removed` or `replaced` (with the old `address`). An unavailable card or a removed customer reports
   nothing here. The state it compares with (per customer only entry ids, name-part letters and individual addresses,
   never the cards) is kept by `marks`: by default `FileMarks` in the state directory (`$MONSTER_STATE_DIR`, else
   `$XDG_STATE_HOME/monster-business`, else `~/.local/state/monster-business`), in `withdrawn-state.json`, so it survives

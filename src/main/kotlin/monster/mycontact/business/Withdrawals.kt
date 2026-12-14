@@ -13,8 +13,8 @@ import java.util.concurrent.ConcurrentHashMap
  * The business terms (clause 3.1) ask the company to delete a withdrawn value within the agreed time.
  */
 object Withdrawals {
-    /** The entry lists of a card, in the order they are reported. */
-    private val LISTS = listOf("m", "p", "a", "e")
+    /** The entry lists of a card, in the order they are reported (sm im ba pa: social media, messengers, bank accounts, payment handles). */
+    private val LISTS = listOf("m", "p", "a", "e", "sm", "im", "ba", "pa")
 
     /** The parts of the name object, in the order they are reported. */
     private val NAME = listOf("g", "f", "m", "p", "s", "c")
@@ -46,7 +46,7 @@ object Withdrawals {
     }
 
     /**
-     * The fingerprint of a card: {m, p, a, e: the ids (non-empty strings) of its entries, sorted; n: the name parts
+     * The fingerprint of a card: {m, p, a, e, sm, im, ba, pa: the ids (non-empty strings) of its entries, sorted; n: the name parts
      * with a non-empty string, in the order g f m p s c; al: {id: address} of the mail entries with al: 1}. Empty parts
      * are left out.
      */
@@ -97,7 +97,7 @@ object Withdrawals {
      * The values withdrawn between the state of the previous pull ([previous], null if there was none) and the result
      * of this one ([current], the JSON of [Pull.toJson]: at, customers, removed). Only customers with a card in both
      * count; one without a card now (unavailable) or a removed one reports nothing. Order: customers as in [current];
-     * per customer m, p, a, e (ids sorted) and then n (g f m p s c).
+     * per customer m, p, a, e, sm, im, ba, pa (ids sorted) and then n (g f m p s c).
      */
     @JvmStatic
     fun withdrawn(previous: JSONObject?, current: JSONObject): List<Withdrawn> {

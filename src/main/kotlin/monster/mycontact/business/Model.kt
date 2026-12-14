@@ -22,7 +22,8 @@ class Field(val type: String, val entry: String?, val level: Int, val status: St
  * @property userId the customer's account (stable; use it as the key in your systems)
  * @property since when the customer started sharing (ISO 8601)
  * @property request the data request answered, and [ref] its reference (your own, e.g. a customer number)
- * @property contact the customer's current card as JSON (n name, m mails, p phones, a addresses, e events), or null
+ * @property contact the customer's current card as JSON (n name, m mails, p phones, a addresses, e events; sm, im, ba,
+ *   pa when the customer shows them to the company's group), or null
  *   while it cannot be read (the customer's key changed and is not confirmed yet, or the view is not there)
  */
 class Customer(val userId: String, val since: String?, val request: String?, val ref: String?, val fields: List<Field>, val contact: JSONObject?) {
@@ -59,7 +60,8 @@ class Removal @JvmOverloads constructor(val userId: String, val ref: String?, va
  * A value a customer withdrew (PROTOCOL.md §8.1): it was in the customer's card at the previous pull and is not now, or
  * the customer gave you a new individual mail address. The business terms ask you to delete it within the agreed time.
  *
- * @property kind "m" mail, "p" phone, "a" address, "e" event (by the entry's id) or "n" a part of the name (id: the
+ * @property kind "m" mail, "p" phone, "a" address, "e" event, "sm" social media profile, "im" messenger, "ba" bank
+ *   account, "pa" payment handle (by the entry's id) or "n" a part of the name (id: the
  *   part's letter, g f m p s c)
  * @property reason "removed", or "replaced" for an individual mail address (al: 1) the customer replaced by a new one
  * @property address the old address of a replaced individual mail address (the one to delete), else null

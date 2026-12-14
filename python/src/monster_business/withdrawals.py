@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 
 # the entry lists of a card and the parts of the name object, in the order they are reported
-LISTS = ("m", "p", "a", "e")
+LISTS = ("m", "p", "a", "e", "sm", "im", "ba", "pa")
 NAME = ("g", "f", "m", "p", "s", "c")
 
 
@@ -29,7 +29,7 @@ def _entries(contact: dict, name: str) -> list:
 
 
 def fingerprint(contact: dict) -> dict:
-    """{m, p, a, e: the ids (non-empty strings) of the card's entries, sorted; n: the name parts with a non-empty string,
+    """{m, p, a, e, sm, im, ba, pa: the ids (non-empty strings) of the card's entries, sorted; n: the name parts with a non-empty string,
     in the order g f m p s c; al: {id: address} of the mail entries with al: 1}. Empty parts are left out."""
     out = {}
     for name in LISTS:
@@ -74,7 +74,7 @@ def withdrawn(previous: dict | None, current: dict) -> list:
     """The values withdrawn between the state of the previous pull (None if there was none) and this pull's result (the
     JSON of Pull.to_json(): at, customers, removed), as [{userId, kind, id, reason, address?, at}]. Only customers with a
     card in both count; one without a card now (unavailable) or a removed one reports nothing. Order: customers as in
-    current; per customer m, p, a, e (ids sorted), then n (g f m p s c)."""
+    current; per customer m, p, a, e, sm, im, ba, pa (ids sorted), then n (g f m p s c)."""
     if previous is None:
         return []
     at = current.get("at") if isinstance(current.get("at"), str) else None
