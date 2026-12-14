@@ -25,7 +25,9 @@ jobs:
         with:
           persist-credentials: false
       # the Gradle wrapper jar must be one Gradle released (it runs with the workflow's token in reach)
-      - uses: gradle/actions/wrapper-validation@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+      - name: The Gradle wrapper jar is the one Gradle published (gradle/check-wrapper.sh)
+        shell: bash
+        run: sh gradle/check-wrapper.sh
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
