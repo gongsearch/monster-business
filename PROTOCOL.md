@@ -263,7 +263,9 @@ list = JSON(Aead.open(derive(AK, "connections"), data, aad = "monster-list:" + u
 | `oxk` | Earlier identities, after a key change: `[{x: X-Wing private key = HKDF(seed, "monster-xwing-v1"), b: public bundle}]` (base64). Try them too when a box doesn't open; they open boxes but cannot sign (the X-Wing part of `b` must be `x`'s). |
 | `oid` | The earlier form of `oxk`: the whole identity seeds (base64). Read it too; when you write the list, turn each seed into an `oxk` entry and remove `oid`, so nobody who opens the list can sign with a retired identity. |
 
-Everything else belongs to the web portal: keep it unchanged.
+Everything else belongs to the web portal: keep it unchanged. This includes `ob` and `ol` (memberships and links of
+the account's own contacts): own contacts now carry their address books in their own sealed data (`b`), and the web
+portal and the app drop `ob` entries as they convert them. A company client reads neither and must not change them.
 
 ### 5.3 Merging the inbox
 
@@ -702,6 +704,8 @@ The events carry `t` in the year 2100, so the vectors never become too old.
     `logged`), and `Bridge.stop()` ends its threads.
     Earlier identities in the list are kept as `oxk` (decryption key and bundle, no seed; §5.3), read in both forms
     and written as `oxk`; `Identity.decryptOnly` (Python `Identity.decrypt_only`).
+  - **Library 1.5.0:** own contacts carry their address books in `b` (§5.2); list writes drop `ob` entries of
+    contacts already carrying `b`. Needed by monster-proxy 0.4.0 (editing own contacts); no change for company clients.
 
 A change that breaks existing clients gets a new version of this document and of the vectors. New event types or
 list fields don't count as breaking: §5.3 and §5.5 already say what to do with unknown ones.

@@ -8,19 +8,19 @@ decrypted here, never on our server. Treat the key like a password.
 
 ## Build
 
-Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.4.0'`):
+Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.5.0'`):
 
 ```xml
 <dependency>
   <groupId>monster.mycontact</groupId>
   <artifactId>monster-business</artifactId>
-  <version>1.4.0</version>
+  <version>1.5.0</version>
 </dependency>
 ```
 
 From the sources:
 
-    ./gradlew build      # tests, build/libs/monster-business-1.4.0.jar, and -all.jar: the command line with everything in it
+    ./gradlew build      # tests, build/libs/monster-business-1.5.0.jar, and -all.jar: the command line with everything in it
 
 ## Use from Java
 
@@ -78,7 +78,7 @@ yet is left out of the card.
 
 ## Command line
 
-    MONSTER_API_KEY=mcm_… java -jar monster-business-1.4.0-all.jar pull [--out customers.json] [--state DIR]
+    MONSTER_API_KEY=mcm_… java -jar monster-business-1.5.0-all.jar pull [--out customers.json] [--state DIR]
 
 prints `{at, customers, removed, withdrawn}` as JSON, the same as the Python package; the removals are confirmed, and the
 state for withdrawn values saved, after the output is written. `--state` is where the list's rollback mark and that
@@ -93,12 +93,12 @@ plain JSON on the company's own network. The data never reach mycontact.monster 
     #   MONSTER_API_KEY=mcm_…
     #   MONSTER_BRIDGE_TOKEN=<at least 32 random characters>
     docker run -d --name monster-bridge -p 127.0.0.1:8080:8080 -v monster-bridge:/data \
-      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.4.0
+      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.5.0
 
 The key and token go in a file, not on the command line, where they would end up in your shell history and in the
 process list.
 
-The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.4.0`).
+The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.5.0`).
 
 Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`:
 
@@ -129,7 +129,7 @@ Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`
   overdrawn.
 - **No TLS of its own:** run it on a private network or behind your reverse proxy, never reachable from the internet.
 - **Your webhook** (§9 of PROTOCOL.md) goes to your own system, which then calls `POST /pull`.
-- **Without Docker:** `java -jar monster-business-1.4.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
+- **Without Docker:** `java -jar monster-business-1.5.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
   same. It listens on 127.0.0.1 unless `--host` or `MONSTER_BRIDGE_HOST` says otherwise (the image sets 0.0.0.0 inside
   its container). The state directory is created readable by you only (700).
 - **Inside your own program (1.3.1):** `Bridge.pull()` does what `POST /pull` does (logs written first), also without

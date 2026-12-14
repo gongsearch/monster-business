@@ -549,6 +549,31 @@ object Lists {
         return B64.enc(Aead.seal(key, json(list), Tokens.listAad(c.userId)))
     }
 
+    // Own contacts seen carrying their address books (b, Own.contactBooks; docs/local-proxy-draft.md §11.2), per
+    // account: their entries in the list's ob (the earlier form) go on the next write, as the web's list.js does.
+    private val withBooks = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+
+    /** Notes own contacts that carry their address books themselves (Own, after reading or writing them). */
+    fun noteConverted(c: Ctx, ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        withBooks.getOrPut(c.userId) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.addAll(ids)
+    }
+
+    /** Drops the ob entries of own contacts noted as carrying b; true if the list changed. */
+    private fun dropConverted(c: Ctx, list: JSONObject): Boolean {
+        val ob = list.optJSONObject("ob") ?: return false
+        val seen = withBooks[c.userId] ?: return false
+        var changed = false
+        for (id in ob.keys().asSequence().toList()) if (id in seen) {
+            ob.remove(id)
+            changed = true
+        }
+        return changed
+    }
+
+    /** True if this session may write the list and own contacts (not while acting with view only). */
+    fun canWrite(c: Ctx): Boolean = !readOnly(c)
+
     /** Changes the list (after merging the inbox): compare-and-set, retried. */
     /** Permissions that may write the list while acting (the server's E2eDelegations.LIST_WRITERS). */
     private val LIST_WRITERS = setOf("answer", "profile", "groups", "invite", "connections", "contacts", "access")
@@ -581,6 +606,7 @@ object Lists {
             val pending = synchronized(sentEvents) { sentEvents.filter { it.owner == c.userId } }
             keepSent(list, pending)
             dropSeeds(list) // no identity seeds in the list (oxk instead, proxy review P1)
+            dropConverted(c, list) // own contacts that carry their address books (b) themselves
             val w = c.v2("list/put", JSONObject().put("data", sealList(c, list)).put("version", r.optLong("version", 0)).put("applied", Json.array(applied)))
             val rc = w.optInt("rc", -1)
             if (rc == 0) {
