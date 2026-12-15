@@ -8,19 +8,19 @@ decrypted here, never on our server. Treat the key like a password.
 
 ## Build
 
-Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.6.0'`):
+Maven Central (Gradle: `implementation 'monster.mycontact:monster-business:1.7.0'`):
 
 ```xml
 <dependency>
   <groupId>monster.mycontact</groupId>
   <artifactId>monster-business</artifactId>
-  <version>1.6.0</version>
+  <version>1.7.0</version>
 </dependency>
 ```
 
 From the sources:
 
-    ./gradlew build      # tests, build/libs/monster-business-1.6.0.jar, and -all.jar: the command line with everything in it
+    ./gradlew build      # tests, build/libs/monster-business-1.7.0.jar, and -all.jar: the command line with everything in it
 
 ## Use from Java
 
@@ -40,7 +40,7 @@ try (MonsterBusiness monster = MonsterBusiness.login(System.getenv("MONSTER_API_
         // r.getUserId() stopped sharing: delete their data unless the law requires you to keep them
     }
     for (Withdrawn w : pull.getWithdrawn()) {
-        // w.getUserId() withdrew one value: w.getKind() (m, p, a, e, sm, im, ba, pa, n) and w.getId(); w.getAddress() for a replaced
+        // w.getUserId() withdrew one value: w.getKind() (m, p, a, e, sm, im, ba, pa, pk, lg, bk, tx, rl, wl, sz, n) and w.getId(); w.getAddress() for a replaced
         // individual address. Delete it within the agreed time (business terms, clause 3.1).
     }
 }
@@ -56,14 +56,21 @@ that does not open) is listed with `contact` null; the others are not affected.
 **Withdrawn values (1.3.0):** a customer can take a single value out of what your company sees, or give you a new
 individual mail address. The business terms (clause 3.1) then ask you to delete that value (the old address) within the
 agreed time. A pull returns full cards, so the library compares each pull with the previous one and lists the
-difference in `getWithdrawn()`: `{userId, kind, id, reason, address?, at}`, `reason` `removed` or `replaced` (with the
-old `address`). A customer whose card is unavailable, or who stopped sharing (`removed`), reports nothing here. The
-library keeps a small state for this (per customer only entry ids, name-part letters and individual addresses, never the
-cards), saved at the end of the pull. By default it is kept in the state directory (`$MONSTER_STATE_DIR`, else
+difference in `getWithdrawn()`: `{userId, kind, id, reason, address?, at}`, `reason` `removed`, `replaced` (a value
+changed under the same id; for a new individual address with the old `address`) or `reduced` (a date whose year is now
+hidden). A customer whose card is unavailable, or who stopped sharing (`removed`), reports nothing here. The
+library keeps a small state for this (per customer only entry ids, name parts, individual addresses and short hashes of
+the values, never the cards), saved at the end of the pull. By default it is kept in the state directory (`$MONSTER_STATE_DIR`, else
 `$XDG_STATE_HOME/monster-business`, else `~/.local/state/monster-business`), so it survives restarts; choose another
 with `monster.setWithdrawalState(new FileMarks(dir))`. `Withdrawals.MemoryStore()` only on purpose: then the first pull
 after a restart reports nothing. With `pull(false)`, `confirmRemovals(pull)` saves it, after you stored the result; until then the same
 values come again. `Withdrawals.withdrawn(previousState, pullJson)` is the comparison on its own (PROTOCOL.md §8.1).
+
+**Public keys:** a card may hold OpenPGP keys and S/MIME certificates in `pk` (`t` `OpenPGP` or `SMIME`, `fp` the
+fingerprint, `ky` the key or certificate, `u` a link; PROTOCOL.md §8.2). `PublicKeys.pgp(ky)` / `PublicKeys.cert(ky)`
+read them, `CryptoPolicy.check(entry)` gives the security check's verdict (`level` `note`, `weak`, `insecure` or null,
+`reasons`) from the rule file built into the library, or a newer one the attestation key signed
+(`CryptoPolicy.verifyPolicy`, `CryptoPolicy.load`). Both are in the package `monster.mycontact.android.e2e`.
 
 `getVerified()` counts only attestations the server signed for that customer's own account (statements of version 2),
 checked against the attestation key built into the library. For a key rotation: `login(key, server, attestationKeys)`
@@ -78,7 +85,7 @@ yet is left out of the card.
 
 ## Command line
 
-    MONSTER_API_KEY=mcm_… java -jar monster-business-1.6.0-all.jar pull [--out customers.json] [--state DIR]
+    MONSTER_API_KEY=mcm_… java -jar monster-business-1.7.0-all.jar pull [--out customers.json] [--state DIR]
 
 prints `{at, customers, removed, withdrawn}` as JSON, the same as the Python package; the removals are confirmed, and the
 state for withdrawn values saved, after the output is written. `--state` is where the list's rollback mark and that
@@ -93,12 +100,12 @@ plain JSON on the company's own network. The data never reach mycontact.monster 
     #   MONSTER_API_KEY=mcm_…
     #   MONSTER_BRIDGE_TOKEN=<at least 32 random characters>
     docker run -d --name monster-bridge -p 127.0.0.1:8080:8080 -v monster-bridge:/data \
-      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.6.0
+      --env-file monster-bridge.env ghcr.io/gongsearch/monster-business:1.7.0
 
 The key and token go in a file, not on the command line, where they would end up in your shell history and in the
 process list.
 
-The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.6.0`).
+The image is for amd64 and arm64. To build it yourself: `sh docker/build.sh` (image `monster-business:1.7.0`).
 
 Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`:
 
@@ -129,7 +136,7 @@ Every call except `/health` needs `Authorization: Bearer <MONSTER_BRIDGE_TOKEN>`
   overdrawn.
 - **No TLS of its own:** run it on a private network or behind your reverse proxy, never reachable from the internet.
 - **Your webhook** (§9 of PROTOCOL.md) goes to your own system, which then calls `POST /pull`.
-- **Without Docker:** `java -jar monster-business-1.6.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
+- **Without Docker:** `java -jar monster-business-1.7.0-all.jar serve [--port 8080] [--host 127.0.0.1] [--state DIR]` does the
   same. It listens on 127.0.0.1 unless `--host` or `MONSTER_BRIDGE_HOST` says otherwise (the image sets 0.0.0.0 inside
   its container). The state directory is created readable by you only (700).
 - **Inside your own program (1.3.1):** `Bridge.pull()` does what `POST /pull` does (logs written first), also without

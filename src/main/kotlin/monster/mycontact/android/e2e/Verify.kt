@@ -42,8 +42,17 @@ object Verify {
 
     fun mailKey(a: String?) = (a ?: "").trim().lowercase(Locale.ROOT)
 
-    /** maildomain: the part after the last "@", trimmed, lower case (docs/alias-mail-draft.md §3). */
-    fun domainKey(a: String?): String? = (a ?: "").substringAfterLast('@', "").trim().lowercase(Locale.ROOT).ifEmpty { null }
+    private val MAIL_DOMAIN = Regex("^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.){1,8}[a-z]{2,63}$")
+
+    /**
+     * maildomain: the domain of an address that is one (Contact.MAIL: exactly one "@", nothing else around it;
+     * security review K4), or of "@domain" (an entry's individual addresses), lower case; null for anything else.
+     */
+    fun domainKey(a: String?): String? {
+        val s = (a ?: "").trim()
+        if (s.startsWith("@")) return s.substring(1).lowercase(Locale.ROOT).takeIf { MAIL_DOMAIN.matches(it) }
+        return if (Contact.MAIL.matches(s)) s.substring(s.indexOf('@') + 1).lowercase(Locale.ROOT) else null
+    }
 
     fun nameKey(g: String?, f: String?) = norm((g ?: "").trim().split(Regex("\\s+"))[0]) + "|" + norm(f)
     fun addressKey(s: String?, pc: String?, c: String?) = norm(s) + "|" + norm(pc) + "|" + norm(c)
@@ -208,7 +217,8 @@ object Verify {
 
     // ------------------------------------------------------------------ checking
 
-    class Mark(val type: String, val method: String, val level: Int, val at: String)
+    /** A checked statement: type, method ("mail", "de-eid", "vies", "account": the login address at sign-up, K2), level, when; domain: the domain a maildomain statement was checked for (K4). */
+    class Mark(val type: String, val method: String, val level: Int, val at: String, val domain: String? = null)
 
     @Volatile private var key: Identity.PublicBundle? = null
     private val checked = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
@@ -253,7 +263,7 @@ object Verify {
                 checked[id] = r
                 r
             }
-            if (ok) out.add(Mark(st.optString("t"), st.optString("m"), st.optInt("l"), st.optString("at")))
+            if (ok) out.add(Mark(st.optString("t"), st.optString("m"), st.optInt("l"), st.optString("at"), if (st.optString("t") == "maildomain") keyOf("maildomain", value) else null))
         }
         return out
     }

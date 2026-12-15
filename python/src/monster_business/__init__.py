@@ -12,15 +12,18 @@
         for w in pull.withdrawn:
             ...  # delete that value of w["userId"] (w["kind"], w["id"]; w.get("address") for a replaced address)
 """
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
+from . import cryptopolicy, keys  # noqa: E402 - public keys in a card (PROTOCOL.md §8.2)
 from .client import SERVER, Customer, Field, MonsterBusiness, Pull, Removal  # noqa: E402
 from .crypto import SecurityError  # noqa: E402
 from .http import ApiError  # noqa: E402
+from .keys import PublicKeyError  # noqa: E402
 from .marks import FileMarks, MemoryMarks  # noqa: E402
 from .webhooks import verify_webhook  # noqa: E402
 from .withdrawals import fingerprint, next_state, withdrawn  # noqa: E402
 
 __version__ = VERSION
 __all__ = ["VERSION", "SERVER", "MonsterBusiness", "Pull", "Customer", "Field", "Removal", "ApiError", "SecurityError",
-           "FileMarks", "MemoryMarks", "verify_webhook", "withdrawn", "next_state", "fingerprint"]
+           "FileMarks", "MemoryMarks", "verify_webhook", "withdrawn", "next_state", "fingerprint",
+           "keys", "cryptopolicy", "PublicKeyError"]

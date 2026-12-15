@@ -91,7 +91,7 @@ class Field:
 class Customer:
     """A customer who answered one of your data requests. Use user_id as the key in your systems.
 
-    contact: the customer's current card (n name, m mails, p phones, a addresses, e events; sm, im, ba, pa when the
+    contact: the customer's current card (n name, m mails, p phones, a addresses, e events; sm, im, ba, pa, pk (public keys) when the
     customer shows them to your group), or None while it cannot be read (the customer's key changed and is not confirmed yet, or the view is not there).
     """
     user_id: str

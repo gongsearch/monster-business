@@ -388,7 +388,7 @@ own address there (§8, individual mail addresses). The server attests the domai
 `u`". For a **mail** field, an attestation of type `maildomain` on the entry counts too. Check it as above, with these
 differences:
 - step 1 takes `st.t = "maildomain"` (for a mail field), and the hash of step 3 uses `t = "maildomain"`;
-- its match key is the domain: the part of `a` after the last `@`, trimmed, in lower case (none without an `@`);
+- its match key is the domain: `a` trimmed must be a mail address with exactly one `@` (the profile format: letters, digits and `._%+-` before it, a domain after it); the part after the `@` in lower case. Anything else (`a@b@domain`, spaces, no `@`) has no match key and gets no mark (since library 1.6.0, security review K4; before, the part after the last `@` counted);
 - it holds only while `at` (ISO 8601) is **less than 366 days** before now: the customer renews it every year;
 - it counts as level 1.
 
@@ -403,7 +403,7 @@ A changed value no longer matches, so its mark disappears by itself.
 | `birthday` | `e[]` entry `{t: "Birthday", d}` | `d` when it is `YYYY-MM-DD` |
 | `address` | `a[]` entry `{s, pc, c}` | `N(s) + "\|" + N(pc) + "\|" + N(c)` (needs `s` and `c`) |
 | `company` | `n` `{c}` | `N(c)` |
-| `maildomain` | `m[]` entry `{a}` | the part of `a` after the last `@`, trimmed and in lower case |
+| `maildomain` | `m[]` entry `{a}` | the domain of `a` (trimmed) when it is a mail address with exactly one `@`, in lower case |
 | `phone` | | none yet: level 0 |
 
 **`N(x)`**, applied in this order:
@@ -505,8 +505,9 @@ keeping them.
 
 ### 8.1 Withdrawn values
 
-A customer can take a single value out of what you see (it is missing from the next pull), or give you a new
-individual mail address (the old one then counts as withdrawn). The business terms (clause 3.1) end the sharing of that
+A customer can take a single value out of what you see (it is missing from the next pull), change a value (the old
+one then counts as withdrawn), hide the year of a date, or give you a new individual mail address (the old one then
+counts as withdrawn). The business terms (clause 3.1) end the sharing of that
 value: delete it within the agreed time. The pull returns full cards, so the client compares each pull with the state
 the previous one left and reports the difference as `withdrawn`.
 
@@ -515,17 +516,29 @@ needed to notice a withdrawal, never the card itself:
 
 ```json
 {"m": ["<ids>"], "p": ["<ids>"], "a": ["<ids>"], "e": ["<ids>"], "sm": ["<ids>"], "im": ["<ids>"], "ba": ["<ids>"], "pa": ["<ids>"],
- "n": ["<letters>"], "al": {"<id>": "<address>"}}
+ "pk": ["<ids>"], "lg": ["<ids>"], "bk": ["<ids>"], "tx": ["<ids>"], "rl": ["<ids>"], "wl": ["<ids>"], "sz": ["<ids>"],
+ "o": ["<ids>"], "w": ["<ids>"], "cp": ["<ids>"], "rh": ["rh"], "aw": ["aw"],
+ "n": ["<names>"], "al": {"<id>": "<address>"}, "v": {"<kind>": {"<id or name part>": "<hash>"}}, "y": ["<ids>"]}
 ```
 
-- `m`, `p`, `a`, `e`, `sm`, `im`, `ba`, `pa`: the `id`s of the card's entries (mail addresses, phone numbers,
-  addresses, dates, social media profiles, messengers, bank accounts, payment handles), only non-empty strings,
-  sorted, without duplicates. A data request cannot ask for the last four, but a customer may show them to the
-  company's group;
-- `n`: the letters of the name parts `g f m p s c` whose value is a non-empty string, in that order;
+- `m`, `p`, `a`, `e`, `sm`, `im`, `ba`, `pa`, `pk`, `lg`, `bk`, `tx`, `rl`, `wl`, `sz`, `o`, `w`, `cp`: the `id`s of
+  the card's entries (mail addresses, phone numbers, addresses, dates, social media profiles, messengers, bank
+  accounts, payment handles, public keys, languages, booking links, business identifiers, relations, wishlist links,
+  sizes, organisations, web sites, contact persons; §8.3), only non-empty strings, sorted, without duplicates. A data
+  request cannot ask for the lists after `e`, but a customer may show them to the company's group;
+- `rh`, `aw`: `["rh"]`, `["aw"]` when the card has a non-empty object `rh` (reachability) or `aw` (away notice): a
+  single object counts as one entry whose id is its own name;
+- `n`: the name parts `g f m p s c lf nn ad pg pf pr ab` whose value is a non-empty string, in that order (`nn`, `ad`:
+  the nickname and form of address the customer gives the company's group);
 - `al`: for each mail entry with `al` the integer 1, a non-empty string `id` and a non-empty string `a`: `id` → `a`
   (the first entry of an id counts). These addresses are kept because a replaced one must be reported;
-- empty parts are left out.
+- `v`: a short hash of each value: per kind (a list name, `rh`, `aw`, or `n`) and id (or name part), the first 16
+  hex digits (lower case) of SHA-256 over the canonical JSON (§2) of the value. For an entry or `rh`/`aw` that is the
+  object without the keys `id t l pf al vf g gy` (its type, label, marks and attestations are not its value); for a
+  name part its string. Only to notice a change; the value itself is never kept;
+- `y`: the ids of the `e` entries whose `d` starts with four digits and `-` (the date has a year), sorted;
+- empty parts are left out. A state written by library 1.6.0 or older has no `v` and `y`: nothing is then reported as
+  replaced or reduced, and the next state has them.
 
 Keep it with the rollback mark (§5.1), as private (mode 600) and written as safely (a new file moved over the old one).
 A damaged state fails closed: taking it as empty would skip the values withdrawn since.
@@ -536,14 +549,20 @@ A damaged state fails closed: taking it as empty would skip the values withdrawn
    removal covers all of their data), one whose `contact` is null now (unavailable is not withdrawn), and one without a
    fingerprint in the previous state (new). A customer missing from the result reports nothing either.
 3. For the others, compute the fingerprint of the current card and compare with the previous one:
-   - for `m`, `p`, `a`, `e`, `sm`, `im`, `ba`, `pa` in this order, each previous id (sorted): missing now →
+   - for `m`, `p`, `a`, `e`, `sm`, `im`, `ba`, `pa`, `pk`, `lg`, `bk`, `tx`, `rl`, `wl`, `sz`, `o`, `w`, `cp`, `rh`,
+     `aw` in this order, each previous id (sorted): missing now →
      `{userId, kind: list name, id, reason: "removed", at}`;
    - an id of `m` still there but with an address in the previous `al`: if the current entry's `a` differs from that
-     address (a new individual address), → `{userId, kind: "m", id, reason: "replaced", address: the OLD address, at}`;
-   - then each previous letter of `n` (order `g f m p s c`) that is missing now → `{userId, kind: "n", id: letter,
-     reason: "removed", at}`.
+     address (a new individual address), → `{userId, kind: "m", id, reason: "replaced", address: the OLD address, at}`
+     (and nothing more for this id);
+   - otherwise an id still there whose hash is in the previous `v` and differs now: an `e` id that is in the previous
+     `y` but not in the current one (the year is hidden now) → `{userId, kind: "e", id, reason: "reduced", at}`; any
+     other → `{userId, kind, id, reason: "replaced", at}` (without the value: delete the old one, keep the new one);
+   - then each previous name part of `n` (order `g f m p s c lf nn ad pg pf pr ab`): missing now → `{userId, kind:
+     "n", id: the part, reason: "removed", at}`; still there with a different hash → the same with `reason:
+     "replaced"`.
    `at` is the pull's `at`.
-4. Not withdrawals: a changed value of an entry still there (an update), a new entry or name part, a field of the
+4. Not withdrawals: a new entry or name part, a changed type, label or preferred mark of an entry, a field of the
    request that is now `declined` (its entry's own rule covers it, so it is not reported twice).
 
 **The next state:** for each customer of the result (once), not in `removed`: the fingerprint of the card, or, if
@@ -561,6 +580,44 @@ together with its copies. The bridge stamps each entry with the time it was logg
 older than 30 days on start, after each pull and when a log is read; its numbers `n` keep growing (the highest one is
 kept), so a caller asking `after=<n>` is not confused by the gap. Whoever reads such a log must take what it needs
 within these 30 days.
+
+### 8.2 Public keys in a card
+
+A customer may show public OpenPGP keys and S/MIME certificates (API `docs/pgp-keys-draft.md`) in the list `pk` of
+the card (not `k`: that is the account kind). Entries as in the other lists (`id`, `t`, `g` only in the customer's own
+profile), with `t` `OpenPGP` or `SMIME`; `fp` the fingerprint, upper-case hex without spaces (OpenPGP: 40 characters
+for v4, 64 for v6; S/MIME: SHA-256 of the certificate's DER); `ky` the key as stored: OpenPGP ASCII armor (optional),
+S/MIME the certificate as PEM (required); `u` an https link where the key is published (optional). The customer's
+client checked them before saving: `fp` matches `ky`. Signatures are not checked: user IDs, expiry and subject are
+hints, the fingerprint is the trust anchor. The libraries read them (Kotlin `PublicKeys`, Python
+`monster_business.keys`).
+
+**Security check:** keys are checked against rules the server publishes as data: `GET /api/crypto-policy` returns
+`{v: 1, version, rules, texts, sig, fp}`, `sig` the attestation key's signature (§6, the pinned key) with context
+`monster-crypto-policy` and 32 zero bytes over the canonical JSON of the file without `sig` and `fp`. A file that does
+not check is ignored. Each library ships a copy (`crypto-policy.json`) and uses the newer `version` of the two. A rule
+holds conditions only (`kind`, `alg`, `bitsBelow`, `curves`, `hash`, `keyVersion`, `validityDaysOver`,
+`expiresWithinDays`, `noPostQuantum`) and `level` (`insecure`, `weak`, `note`), `reason`, `source`; a rule with a
+field the client does not know never matches. Kotlin `CryptoPolicy`, Python `monster_business.cryptopolicy`;
+vectors `vectors/pgp-vectors.json`.
+
+### 8.3 Addressing, business and family fields in a card
+
+A customer may show more fields to the company's group (API `docs/profile-more-draft.md`). In a card (a group's view):
+- in the name object: `n.pr` pronouns, `n.ab` "about me" (several lines), `n.nn` the nickname and `n.ad` the form of
+  address (`formal` | `informal`) the customer chose for this group;
+- the flag `pf: true` on the one preferred entry of `p`, `m`, `im`; `t` `Invoice` on addresses and mail;
+- a date with the year hidden from this group comes as `--MM-DD`;
+- lists with `id` (withdrawals, §8.1): `lg` `{c, lv}` languages (BCP 47 code, level `native` | `fluent` | `basic`),
+  `bk` / `wl` `{u, l?}` booking and wishlist links (https), `tx` `{t, v, co?, l?}` business identifiers (`VAT`,
+  `TaxNumber` with `co`, `Register` with the court in `l`, `Custom` with `l`), `rl` `{t, nm, l?}` relations (names only),
+  `sz` `{t, v, sy?, l?}` sizes;
+- single objects without `id`: `rh` `{d, tz, x?}` reachable hours in the customer's time zone (`d` as an address's
+  opening hours) and `aw` `{x, until?, c?}` an away notice (only while it lasts). Neither is reported as withdrawn:
+  they are not values to delete but notes that change.
+
+The shared `Contact` of the Kotlin library reads them (`reachability`, `awayActive`, `normalizeVat`, `vatParts`);
+vectors `vectors/profile-more-vectors.json` (a copy of the API's `dev/profile-more-vectors.json`).
 
 ## 9. Webhooks
 
@@ -624,7 +681,14 @@ These are also open to API keys, but not used by the pull:
 | `webhook` | a signature |
 | `negative` | a forged event (signed by someone else), a box under the wrong context, a view under the wrong key version, a changed webhook body: all must fail |
 | `scenario` | a whole pull, described below |
-| `withdrawn` | withdrawn values (§8.1): `cases` of a previous state (`null`: none) and a pull's result (`current`), with the values to report (`expect`, in this order) and the state to keep (`next`): an entry removed, name parts removed, an individual address replaced, a card unavailable, the first pull, a customer removed |
+| `withdrawn` | withdrawn values (§8.1): `cases` of a previous state (`null`: none) and a pull's result (`current`), with the values to report (`expect`, in this order) and the state to keep (`next`): an entry removed, name parts removed, an individual address replaced, a card unavailable, the first pull, a customer removed, the newer lists, public keys, the lists of §8.3 |
+
+`vectors/profile-more-vectors.json` (a copy of the API's `dev/profile-more-vectors.json`): the fields of §8.3 as the
+shared `Contact` cleans, renders and reads them (`ProfileMoreVectorsTest`).
+
+`vectors/pgp-vectors.json` (a copy of the API's `dev/pgp-vectors.json`): public keys and certificates (§8.2) with
+their facts, the security check's results against `crypto-policy.json` at `now`, refusals, the rule evaluator, and
+profiles with keys.
 
 **The scenario:** the server's state before the pull is in `scenario.server`; what must come out is in
 `scenario.expect`. `scenario.now` is the time to count attestation ages against (§6, `maildomain`).
@@ -714,6 +778,12 @@ The events carry `t` in the year 2100, so the vectors never become too old.
     (payment handles), more dates in `e` and the name fields `nn`, `pg`, `pf` (§8.1: withdrawn values cover the new
     lists). Unknown lists were ignored before, so older clients keep working without them. monster-proxy 0.5.0 reads
     and writes them in vCards.
+  - **Library 1.7.0:** public keys `pk` (OpenPGP and S/MIME, §8.2; `PublicKeys`, `CryptoPolicy` with the signed rule
+    file, self-signatures checked), the addressing, business and family fields (§8.3), a tolerant check of received
+    views (`Contact.cleanReceived`), and the findings of the security review of 2026-12-15. Withdrawn values (security review 2026-12-14 A6) also cover `o`, `w`, `cp`, `rh`, `aw`
+    and the name parts `lf nn ad pg pf pr ab`, and report a value changed under the same id (`replaced`) and a hidden
+    year (`reduced`); the state gets `v` and `y` (§8.1). `business-v1.json`: the `withdrawn` section has three more
+    cases and the new state fields in `next`.
 
 A change that breaks existing clients gets a new version of this document and of the vectors. New event types or
 list fields don't count as breaking: §5.3 and §5.5 already say what to do with unknown ones.

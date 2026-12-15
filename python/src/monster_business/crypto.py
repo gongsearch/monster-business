@@ -283,11 +283,20 @@ def match_key(t: str, value) -> str | None:
     return None
 
 
+_MAIL = re.compile(r"^(?=[a-zA-Z0-9@._%+-]{6,254}$)[a-zA-Z0-9._%+-]{1,64}@(?:[a-zA-Z0-9-]{1,63}\.){1,8}[a-zA-Z]{2,63}$")
+_DOMAIN = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,8}[a-z]{2,63}$")
+
+
 def domain_key(a) -> str | None:
-    """The match key of type maildomain of a mail address: the part after the last "@", trimmed, lower case."""
-    if not isinstance(a, str) or "@" not in a:
+    """The match key of type maildomain: the domain of a mail address that is one (exactly one "@", nothing else
+    around it; security review K4), or of "@domain", lower case; None for anything else."""
+    if not isinstance(a, str):
         return None
-    return a.rsplit("@", 1)[1].strip().lower() or None
+    s = a.strip()
+    if s.startswith("@"):
+        d = s[1:].lower()
+        return d if _DOMAIN.fullmatch(d) else None
+    return s[s.index("@") + 1:].lower() if _MAIL.fullmatch(s) else None
 
 
 def _fresh(at, now: datetime) -> bool:

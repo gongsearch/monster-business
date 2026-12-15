@@ -189,11 +189,20 @@ def match_key(t: str, v: dict):
     return None
 
 
-def domain_key(a):
-    """maildomain: the part of a mail address after the last "@", trimmed, lower case."""
-    if not isinstance(a, str) or "@" not in a:
+_MAIL = re.compile(r"^(?=[a-zA-Z0-9@._%+-]{6,254}$)[a-zA-Z0-9._%+-]{1,64}@(?:[a-zA-Z0-9-]{1,63}\.){1,8}[a-zA-Z]{2,63}$")
+_DOMAIN = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,8}[a-z]{2,63}$")
+
+
+def domain_key(a) -> str | None:
+    """The match key of type maildomain: the domain of a mail address that is one (exactly one "@", nothing else
+    around it; security review K4), or of "@domain", lower case; None for anything else."""
+    if not isinstance(a, str):
         return None
-    return a.rsplit("@", 1)[1].strip().lower() or None
+    s = a.strip()
+    if s.startswith("@"):
+        d = s[1:].lower()
+        return d if _DOMAIN.fullmatch(d) else None
+    return s[s.index("@") + 1:].lower() if _MAIL.fullmatch(s) else None
 
 
 def iso(text: str) -> datetime:
@@ -558,20 +567,40 @@ def check_scenario(v: dict):
 
 # ---------------------------------------------------------------------- §8.1 withdrawn values
 
+KINDS = ("m", "p", "a", "e", "sm", "im", "ba", "pa", "pk", "lg", "bk", "tx", "rl", "wl", "sz", "o", "w", "cp", "rh", "aw")
+PARTS = ("g", "f", "m", "p", "s", "c", "lf", "nn", "ad", "pg", "pf", "pr", "ab")
+
+
+def value_hash(value) -> str:
+    """16 hex digits of SHA-256 over the canonical JSON of a value (an entry without id t l pf al vf g gy)."""
+    if isinstance(value, dict):
+        value = {k: x for k, x in value.items() if k not in ("id", "t", "l", "pf", "al", "vf", "g", "gy")}
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()[:16]
+
+
 def card_state(card: dict) -> dict:
-    """What a pull keeps of a card: entry ids, name-part letters, the addresses of al: 1 mail entries."""
-    st = {}
-    for kind in ("m", "p", "a", "e", "sm", "im", "ba", "pa"):
-        ids = set()
+    """What a pull keeps of a card: entry ids (rh, aw: their own name), name-part letters, the addresses of al: 1 mail
+    entries, value hashes, the dates with a year."""
+    st, hashes = {}, {}
+    for kind in KINDS:
+        if kind in ("rh", "aw"):
+            x = card.get(kind)
+            if isinstance(x, dict) and x:
+                st[kind] = [kind]
+                hashes[kind] = {kind: value_hash(x)}
+            continue
+        h = {}
         for x in card.get(kind) or []:
-            if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]:
-                ids.add(x["id"])
-        if ids:
-            st[kind] = sorted(ids)
+            if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"] and x["id"] not in h:
+                h[x["id"]] = value_hash(x)
+        if h:
+            st[kind] = sorted(h)
+            hashes[kind] = h
     name = card.get("n") if isinstance(card.get("n"), dict) else {}
-    letters = [k for k in "gfmpsc" if isinstance(name.get(k), str) and name[k]]
+    letters = [k for k in PARTS if isinstance(name.get(k), str) and name[k]]
     if letters:
         st["n"] = letters
+        hashes["n"] = {k: value_hash(name[k]) for k in letters}
     own = {}
     for x in card.get("m") or []:
         if isinstance(x, dict) and type(x.get("al")) is int and x["al"] == 1 and isinstance(x.get("id"), str) and x["id"] \
@@ -579,6 +608,12 @@ def card_state(card: dict) -> dict:
             own.setdefault(x["id"], x["a"])
     if own:
         st["al"] = own
+    if hashes:
+        st["v"] = hashes
+    years = sorted({x["id"] for x in card.get("e") or [] if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]
+                    and isinstance(x.get("d"), str) and len(x["d"]) > 4 and x["d"][:4].isascii() and x["d"][:4].isdigit() and x["d"][4] == "-"})
+    if years:
+        st["y"] = years
     return st
 
 
@@ -600,17 +635,30 @@ def withdrawn_values(previous, result: dict):
         nxt[user] = now = card_state(card)
         if previous is None or old is None:
             continue
-        for kind in ("m", "p", "a", "e", "sm", "im", "ba", "pa"):
+        at = result["at"]
+
+        def differs(kind, i):
+            was = old.get("v", {}).get(kind, {}).get(i)
+            return was is not None and now.get("v", {}).get(kind, {}).get(i) != was
+
+        for kind in KINDS:
             for i in sorted(old.get(kind, [])):
                 if i not in now.get(kind, []):
-                    out.append({"userId": user, "kind": kind, "id": i, "reason": "removed", "at": result["at"]})
-                elif kind == "m" and i in old.get("al", {}):
+                    out.append({"userId": user, "kind": kind, "id": i, "reason": "removed", "at": at})
+                    continue
+                if kind == "m" and i in old.get("al", {}):
                     current = [x.get("a") for x in card["m"] if isinstance(x, dict) and x.get("id") == i][0]
                     if current != old["al"][i]:
-                        out.append({"userId": user, "kind": "m", "id": i, "reason": "replaced", "address": old["al"][i], "at": result["at"]})
-        for k in "gfmpsc":
+                        out.append({"userId": user, "kind": "m", "id": i, "reason": "replaced", "address": old["al"][i], "at": at})
+                        continue
+                if differs(kind, i):
+                    why = "reduced" if kind == "e" and i in old.get("y", []) and i not in now.get("y", []) else "replaced"
+                    out.append({"userId": user, "kind": kind, "id": i, "reason": why, "at": at})
+        for k in PARTS:
             if k in old.get("n", []) and k not in now.get("n", []):
-                out.append({"userId": user, "kind": "n", "id": k, "reason": "removed", "at": result["at"]})
+                out.append({"userId": user, "kind": "n", "id": k, "reason": "removed", "at": at})
+            elif k in old.get("n", []) and differs("n", k):
+                out.append({"userId": user, "kind": "n", "id": k, "reason": "replaced", "at": at})
     return out, nxt
 
 

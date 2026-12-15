@@ -2,16 +2,33 @@
 
 A pull returns full cards, so a value the customer took out of what the company sees is simply missing from the next
 one. withdrawn() compares a pull's result with the state the previous pull left: per customer a fingerprint of the
-card, holding only the entry ids, the name parts given and the addresses of individual mail entries (al: 1), never the
-whole card. The business terms (clause 3.1) ask the company to delete a withdrawn value within the agreed time.
+card, holding only the entry ids, the name parts given, the addresses of individual mail entries (al: 1), a short hash
+of each value (a value replaced under the same id is withdrawn too) and which dates had a year, never the whole card. The business terms (clause 3.1) ask the company to delete a withdrawn value within the agreed time.
 """
 from __future__ import annotations
 
 import copy
+import hashlib
+import re
 
-# the entry lists of a card and the parts of the name object, in the order they are reported
-LISTS = ("m", "p", "a", "e", "sm", "im", "ba", "pa")
-NAME = ("g", "f", "m", "p", "s", "c")
+from .cryptopolicy import canonical
+
+# the entry lists of a card, then the single objects rh and aw (pseudo id: their own name), and the parts of the name
+# object, in the order they are reported
+LISTS = ("m", "p", "a", "e", "sm", "im", "ba", "pa", "pk", "lg", "bk", "tx", "rl", "wl", "sz", "o", "w", "cp")
+SINGLES = ("rh", "aw")
+KINDS = LISTS + SINGLES
+NAME = ("g", "f", "m", "p", "s", "c", "lf", "nn", "ad", "pg", "pf", "pr", "ab")
+# what is not the value of an entry: its id, type, label, marks and attestations (a changed type withdraws nothing)
+_NOT_VALUE = ("id", "t", "l", "pf", "al", "vf", "g", "gy")
+_YEAR = re.compile(r"\d{4}-", re.ASCII)
+
+
+def _hash(value) -> str:
+    """A value's short hash: SHA-256 of its canonical JSON (an entry without _NOT_VALUE), the first 16 hex digits."""
+    if isinstance(value, dict):
+        value = {k: v for k, v in value.items() if k not in _NOT_VALUE}
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()[:16]
 
 
 def _non_empty(v) -> str | None:
@@ -29,17 +46,36 @@ def _entries(contact: dict, name: str) -> list:
 
 
 def fingerprint(contact: dict) -> dict:
-    """{m, p, a, e, sm, im, ba, pa: the ids (non-empty strings) of the card's entries, sorted; n: the name parts with a non-empty string,
-    in the order g f m p s c; al: {id: address} of the mail entries with al: 1}. Empty parts are left out."""
-    out = {}
+    """{m … cp: the ids (non-empty strings) of the card's entries, sorted; rh, aw: ["rh"], ["aw"] when the card has one;
+    n: the name parts with a non-empty string, in the order g f m p s c lf nn ad pg pf pr ab; al: {id: address} of the
+    mail entries with al: 1; v: {kind: {id or name part: hash of its value}}; y: the ids of e entries whose date has a
+    year}. Empty parts are left out."""
+    out, v = {}, {}
     for name in LISTS:
-        ids = sorted({i for i in (_non_empty(e.get("id")) for e in _entries(contact, name)) if i is not None})
-        if ids:
-            out[name] = ids
+        hashes = {}
+        for e in _entries(contact, name):
+            i = _non_empty(e.get("id"))
+            if i is not None and i not in hashes:
+                hashes[i] = _hash(e)
+        if hashes:
+            out[name] = sorted(hashes)
+            v[name] = {i: hashes[i] for i in sorted(hashes)}
+    for single in SINGLES:
+        o = contact.get(single)
+        if isinstance(o, dict) and o:
+            out[single] = [single]
+            v[single] = {single: _hash(o)}
     n = contact.get("n")
     parts = [p for p in NAME if isinstance(n, dict) and _non_empty(n.get(p)) is not None]
     if parts:
         out["n"] = parts
+        v["n"] = {p: _hash(n[p]) for p in parts}
+    if v:
+        out["v"] = v
+    years = sorted({e["id"] for e in _entries(contact, "e")
+                    if _non_empty(e.get("id")) is not None and isinstance(e.get("d"), str) and _YEAR.match(e["d"])})
+    if years:
+        out["y"] = years
     al = {}
     for e in _entries(contact, "m"):
         i, a = _non_empty(e.get("id")), _non_empty(e.get("a"))
@@ -74,7 +110,9 @@ def withdrawn(previous: dict | None, current: dict) -> list:
     """The values withdrawn between the state of the previous pull (None if there was none) and this pull's result (the
     JSON of Pull.to_json(): at, customers, removed), as [{userId, kind, id, reason, address?, at}]. Only customers with a
     card in both count; one without a card now (unavailable) or a removed one reports nothing. Order: customers as in
-    current; per customer m, p, a, e, sm, im, ba, pa (ids sorted), then n (g f m p s c)."""
+    current; per customer m … cp, rh, aw (ids sorted), then n (g f m p s c lf nn ad pg pf pr ab). Reasons: removed;
+    replaced (a new individual address, with the old one; or a value changed under the same id, when the previous state
+    has its hash); reduced (a date whose year is now hidden)."""
     if previous is None:
         return []
     at = current.get("at") if isinstance(current.get("at"), str) else None
@@ -94,7 +132,17 @@ def withdrawn(previous: dict | None, current: dict) -> list:
             continue
         now = fingerprint(contact)
         old_addresses = before.get("al") if isinstance(before.get("al"), dict) else {}
-        for name in LISTS:
+        old_hashes = before.get("v") if isinstance(before.get("v"), dict) else {}
+        new_hashes = now.get("v", {})
+        old_years, new_years = set(_strings(before, "y")), set(_strings(now, "y"))
+
+        def changed(kind, i):
+            # a value changed under the same id (only when the previous state has its hash: older states have none)
+            olds = old_hashes.get(kind)
+            old = olds.get(i) if isinstance(olds, dict) else None
+            return isinstance(old, str) and new_hashes.get(kind, {}).get(i) != old
+
+        for name in KINDS:
             present = set(_strings(now, name))
             for i in sorted(_strings(before, name)):
                 if i not in present:
@@ -105,10 +153,18 @@ def withdrawn(previous: dict | None, current: dict) -> list:
                     entry = next((e for e in _entries(contact, "m") if e.get("id") == i), None)
                     if entry is None or entry.get("a") != old:
                         item(user, "m", i, "replaced", old)
+                        continue
+                if changed(name, i):
+                    reduced = name == "e" and i in old_years and i not in new_years
+                    item(user, name, i, "reduced" if reduced else "replaced")
         parts = set(_strings(now, "n"))
         for p in NAME:
-            if p in _strings(before, "n") and p not in parts:
+            if p not in _strings(before, "n"):
+                continue
+            if p not in parts:
                 item(user, "n", p)
+            elif changed("n", p):
+                item(user, "n", p, "replaced")
     return out
 
 

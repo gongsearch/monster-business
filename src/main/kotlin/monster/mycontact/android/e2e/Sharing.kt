@@ -448,7 +448,8 @@ object Sharing {
                 try {
                     val opened = Lists.parse(Aead.open(B64.dec(key.getString("k")), B64.dec(view.getString("data")),
                         Tokens.viewAad(UUID.fromString(key.getString("p")), key.optInt("kv", 1))))
-                    contact = Alias.merge(opened.optJSONObject("c"), key.optJSONObject("pa"))
+                    // checked as the owner's own data is, but tolerantly: bad entries go, not the view (review 2026-12-15)
+                    contact = Contact.cleanReceived(Alias.merge(opened.optJSONObject("c"), key.optJSONObject("pa")))
                     photo = opened.optJSONObject("ph")
                 } catch (e: Exception) {
                     Log.w(TAG, "A view does not open", e)

@@ -18,7 +18,7 @@ import java.util.Locale
  *   someone else's card proves nothing;
  * - a mail address also counts as level 1 through a `maildomain` attestation (an individual address at the customer's
  *   own catch-all domain, alias-mail-draft §3): its match key is the domain, and it holds for 366 days after `at`.
- *   The app's Verify knows no `maildomain` yet, so its match key is computed here ([domainKey]).
+ *   The maildomain match key is the app's Verify.domainKey ([domainKey]).
  *
  * @param accepted the accepted key fingerprints (base64 of SHA-256 of the bundle)
  * @param clock the time a `maildomain` attestation's age is counted against (the test vectors fix it)
@@ -97,13 +97,11 @@ internal class Attestations(private val fetch: (String) -> ByteArray, private va
         const val MAILDOMAIN = "maildomain"
         private val MAILDOMAIN_VALID: Duration = Duration.ofDays(366)
 
-        /** The match key of type `maildomain` of a mail address: the part after the last "@", trimmed, lower case. */
-        fun domainKey(address: String?): String? {
-            val a = address ?: return null
-            val at = a.lastIndexOf('@')
-            if (at < 0) return null
-            return a.substring(at + 1).trim().lowercase(Locale.ROOT).takeIf { it.isNotEmpty() }
-        }
+        /**
+         * The match key of type `maildomain`: the domain of a mail address that is one (exactly one "@", nothing else
+         * around it; security review K4), or of "@domain", lower case; null for anything else (the app's Verify.domainKey).
+         */
+        fun domainKey(address: String?): String? = Verify.domainKey(address)
 
         /** The attestation key of mycontact.monster (production). */
         const val PRODUCTION_FP = "pV6+dYqHCycn1iQMg/Rpuh7qI99mH0+RZtk2x3jijro="
