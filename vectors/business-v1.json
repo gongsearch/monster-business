@@ -210,6 +210,7 @@
   },
   "scenario": {
     "server": {
+      "requests": {"rq_NJKzgTls6-R-r2Sm": {"request": {"u": "80d5d34e-59eb-45b1-a03b-3646c329f2ea"}}, "rq_PqWfYvKtdDPHO-TG": {"request": {"u": "80d5d34e-59eb-45b1-a03b-3646c329f2ea"}}, "rq_aY21TOH5LNXcplBv": {"request": {"u": "80d5d34e-59eb-45b1-a03b-3646c329f2ea"}}, "rq_glYfJPtEjo6kzMoE": {"request": {"u": "80d5d34e-59eb-45b1-a03b-3646c329f2ea"}}, "rq_ufBAwJ1WMXkeU-NG": {"request": {"u": "80d5d34e-59eb-45b1-a03b-3646c329f2ea"}}},
       "keys": {
         "9481bf7f-76a7-40df-824a-bedc9eb11d11": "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",
         "e092d17d-1eed-428c-ae92-7c889467ef26": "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",
@@ -2119,6 +2120,274 @@
             "y": [
               "e2"
             ]
+          }
+        }
+      }
+    ]
+  },
+  "withdrawnKeyed": {
+    "about": "Withdrawn values with the keyed state (PROTOCOL.md §8.1): the hashes of the state are HMAC-SHA256 under the state key = HMAC-SHA256(account key, \"monster-account:withdrawn-state\"), kept as vk. Cases as in withdrawn.",
+    "accountKeyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "stateKeyHex": "ab3bf8c8579807b9af17c7b745596b46e8a681a5cda4af97c37c7922d9962710",
+    "cases": [
+      {
+        "name": "first pull, keyed",
+        "why": "no state yet: the state is stored with keyed hashes (vk), none of the plain ones (v)",
+        "previous": null,
+        "current": {
+          "at": "2026-12-15T12:00:00.000Z",
+          "customers": [
+            {
+              "userId": "cust-1",
+              "since": "2026-12-01T08:00:00Z",
+              "request": "rq_withdrawn",
+              "ref": "K-cust-1",
+              "fields": [],
+              "contact": {
+                "n": {
+                  "g": "Anna",
+                  "f": "Muster"
+                },
+                "m": [
+                  {
+                    "id": "m1",
+                    "t": "Work",
+                    "a": "anna@example.org"
+                  }
+                ],
+                "p": [
+                  {
+                    "id": "p1",
+                    "t": "Mobile",
+                    "n": "+49 151 00000000"
+                  }
+                ]
+              }
+            }
+          ],
+          "removed": []
+        },
+        "expect": [],
+        "next": {
+          "cust-1": {
+            "m": [
+              "m1"
+            ],
+            "p": [
+              "p1"
+            ],
+            "n": [
+              "g",
+              "f"
+            ],
+            "vk": {
+              "m": {
+                "m1": "45046774794caa3f"
+              },
+              "p": {
+                "p1": "dbd69c077cc71713"
+              },
+              "n": {
+                "g": "4703b396a7459b9c",
+                "f": "73c408ecc5578c02"
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "value replaced, keyed state",
+        "why": "m1 has another address under the same id: replaced (compared by vk); p1 only changed its label (not part of the value)",
+        "previous": {
+          "cust-1": {
+            "m": [
+              "m1"
+            ],
+            "p": [
+              "p1"
+            ],
+            "n": [
+              "g",
+              "f"
+            ],
+            "vk": {
+              "m": {
+                "m1": "45046774794caa3f"
+              },
+              "p": {
+                "p1": "dbd69c077cc71713"
+              },
+              "n": {
+                "g": "4703b396a7459b9c",
+                "f": "73c408ecc5578c02"
+              }
+            }
+          }
+        },
+        "current": {
+          "at": "2026-12-15T12:00:00.000Z",
+          "customers": [
+            {
+              "userId": "cust-1",
+              "since": "2026-12-01T08:00:00Z",
+              "request": "rq_withdrawn",
+              "ref": "K-cust-1",
+              "fields": [],
+              "contact": {
+                "n": {
+                  "g": "Anna",
+                  "f": "Muster"
+                },
+                "m": [
+                  {
+                    "id": "m1",
+                    "t": "Work",
+                    "a": "anna.neu@example.org"
+                  }
+                ],
+                "p": [
+                  {
+                    "id": "p1",
+                    "t": "Home",
+                    "n": "+49 151 00000000"
+                  }
+                ]
+              }
+            }
+          ],
+          "removed": []
+        },
+        "expect": [
+          {
+            "userId": "cust-1",
+            "kind": "m",
+            "id": "m1",
+            "reason": "replaced",
+            "at": "2026-12-15T12:00:00.000Z"
+          }
+        ],
+        "next": {
+          "cust-1": {
+            "m": [
+              "m1"
+            ],
+            "p": [
+              "p1"
+            ],
+            "n": [
+              "g",
+              "f"
+            ],
+            "vk": {
+              "m": {
+                "m1": "348633d4e940464e"
+              },
+              "p": {
+                "p1": "dbd69c077cc71713"
+              },
+              "n": {
+                "g": "4703b396a7459b9c",
+                "f": "73c408ecc5578c02"
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "state of the earlier form",
+        "why": "the previous state has plain hashes (v): compared by them once more, and the next state has keyed ones only",
+        "previous": {
+          "cust-1": {
+            "m": [
+              "m1"
+            ],
+            "p": [
+              "p1"
+            ],
+            "n": [
+              "g",
+              "f"
+            ],
+            "v": {
+              "m": {
+                "m1": "54a5816330e49cad"
+              },
+              "p": {
+                "p1": "ef6eb3b167f8d3eb"
+              },
+              "n": {
+                "g": "df30276193104d92",
+                "f": "9f0ef2d2d99fdbee"
+              }
+            }
+          }
+        },
+        "current": {
+          "at": "2026-12-15T12:00:00.000Z",
+          "customers": [
+            {
+              "userId": "cust-1",
+              "since": "2026-12-01T08:00:00Z",
+              "request": "rq_withdrawn",
+              "ref": "K-cust-1",
+              "fields": [],
+              "contact": {
+                "n": {
+                  "g": "Anna",
+                  "f": "Muster"
+                },
+                "m": [
+                  {
+                    "id": "m1",
+                    "t": "Work",
+                    "a": "anna.neu@example.org"
+                  }
+                ],
+                "p": [
+                  {
+                    "id": "p1",
+                    "t": "Home",
+                    "n": "+49 151 00000000"
+                  }
+                ]
+              }
+            }
+          ],
+          "removed": []
+        },
+        "expect": [
+          {
+            "userId": "cust-1",
+            "kind": "m",
+            "id": "m1",
+            "reason": "replaced",
+            "at": "2026-12-15T12:00:00.000Z"
+          }
+        ],
+        "next": {
+          "cust-1": {
+            "m": [
+              "m1"
+            ],
+            "p": [
+              "p1"
+            ],
+            "n": [
+              "g",
+              "f"
+            ],
+            "vk": {
+              "m": {
+                "m1": "348633d4e940464e"
+              },
+              "p": {
+                "p1": "dbd69c077cc71713"
+              },
+              "n": {
+                "g": "4703b396a7459b9c",
+                "f": "73c408ecc5578c02"
+              }
+            }
           }
         }
       }

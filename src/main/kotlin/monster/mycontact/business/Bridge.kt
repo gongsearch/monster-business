@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * logged (`logged`); older entries are deleted on start, after each pull and when a log is read. The numbers n keep
  * growing (the highest one given is kept in `<log>.last`), so `after=<n>` keeps working; a caller must take what it
  * needs within the 30 days.
- * - `GET /usage`: the metering counters. `GET /health`: {ok, version}, without the token.
+ * - `GET /usage`: the metering counters. `GET /health`: {ok} without the token, {ok, version} with it.
  *
  * No TLS of its own: put it on a private network or behind your reverse proxy, never on the internet. Without Docker it
  * listens on 127.0.0.1 unless told otherwise (the image sets MONSTER_BRIDGE_HOST=0.0.0.0 inside its own network).
@@ -84,12 +84,16 @@ class Bridge(
         } catch (e: Exception) {
             System.err.println("monster-business bridge: the logs could not be pruned: " + (e.message ?: e.toString()))
         }
-        val http = HttpServer.create(InetSocketAddress(host, port), 0)
+        // at most CONNECTIONS open connections (the JDK's server reads this once, when it is first used; M22)
+        if (System.getProperty("jdk.httpserver.maxConnections") == null) System.setProperty("jdk.httpserver.maxConnections", CONNECTIONS.toString())
+        val http = HttpServer.create(InetSocketAddress(host, port), BACKLOG)
         http.createContext("/") { ex -> handle(ex) }
-        // daemon threads that end when idle: a server stopped without [stop] (only HttpServer.stop) leaves no threads
-        val pool = ThreadPoolExecutor(THREADS, THREADS, IDLE_SECONDS, TimeUnit.SECONDS, LinkedBlockingQueue()) { r ->
+        // daemon threads that end when idle: a server stopped without [stop] (only HttpServer.stop) leaves no threads.
+        // The queue is bounded: with all workers busy and QUEUE requests waiting, a further one is closed unanswered
+        // instead of piling up (M22).
+        val pool = ThreadPoolExecutor(THREADS, THREADS, IDLE_SECONDS, TimeUnit.SECONDS, LinkedBlockingQueue(QUEUE), { r ->
             Thread(r, "monster-business-bridge-" + THREAD_NUMBER.incrementAndGet()).apply { isDaemon = true }
-        }.apply { allowCoreThreadTimeOut(true) }
+        }, { _, _ -> throw java.util.concurrent.RejectedExecutionException("busy") }).apply { allowCoreThreadTimeOut(true) }
         http.executor = pool
         http.start()
         synchronized(servers) { servers.add(http to pool) }
@@ -110,13 +114,16 @@ class Bridge(
 
     private fun handle(ex: HttpExchange) {
         try {
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            // the token first: who has none gets its answer before a body is read (M22). The version only with it.
+            val known = authorized(ex)
+            if (path == "/health" && method == "GET" && !known) return send(ex, 200, JSONObject().put("ok", true))
+            if (!known) return send(ex, 401, JSONObject().put("error", "token"))
             // the bridge takes no request bodies: read a little (so the request counts as complete) and refuse more
             val body = ex.requestBody.use { it.readNBytes(MAX_BODY + 1) }
             if (body.size > MAX_BODY) return send(ex, 413, JSONObject().put("error", "too_large"))
-            val path = ex.requestURI.path
-            val method = ex.requestMethod
             if (path == "/health" && method == "GET") return send(ex, 200, JSONObject().put("ok", true).put("version", MonsterBusiness.VERSION))
-            if (!authorized(ex)) return send(ex, 401, JSONObject().put("error", "token"))
             when {
                 path == "/pull" && method == "POST" -> send(ex, 200, pull())
                 path == "/customers" && method == "GET" -> send(ex, 200, synchronized(lock) { last } ?: pull())
@@ -128,8 +135,10 @@ class Bridge(
         } catch (e: ApiException) {
             // the server's answer, e.g. 402 credit_low while the company's credit is overdrawn
             send(ex, if (e.status in 400..599) e.status else 502, JSONObject().put("error", e.code ?: "server"))
-        } catch (e: Exception) {
-            System.err.println("monster-business bridge: " + (e.message ?: e.toString()))
+        } catch (e: Throwable) {
+            // also an Error from data of others (a stack overflow, memory): this request fails, the bridge goes on (M7)
+            if (e is VirtualMachineError && e !is StackOverflowError && e !is OutOfMemoryError) throw e
+            System.err.println("monster-business bridge: " + (if (e is Exception) e.message ?: e.toString() else e.javaClass.name))
             try {
                 send(ex, 500, JSONObject().put("error", "internal"))
             } catch (_: Exception) {
@@ -356,6 +365,9 @@ class Bridge(
         val RETENTION: Duration = Duration.ofDays(30)
 
         private const val THREADS = 8
+        private const val QUEUE = 32
+        private const val CONNECTIONS = 64
+        private const val BACKLOG = 32
         private const val IDLE_SECONDS = 30L
         private const val STOP_SECONDS = 1
         private val THREAD_NUMBER = AtomicInteger()

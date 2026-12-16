@@ -2,10 +2,20 @@
 (security review K8), as the web's verifyKey and the Java library's PgpSignatures: only verified ones give the user
 IDs, expiry, hash, subkeys and the revocation shown. Signatures that do not verify are ignored; those with an algorithm
 or hash this client cannot check are ignored and make the key "unchecked". RSA and DSA on Python integers, ECDSA and
-EdDSA with `cryptography`."""
+EdDSA with `cryptography`.
+
+Beyond the signature itself (security review M17), a certification, direct-key signature or binding counts only if
+- it has a creation time, not before its key's creation and not in the future (TIME_SLACK each way),
+- it has not expired (signature expiration, subpacket 3),
+- it has no critical subpacket this client does not know (ignored, and the key is "unchecked");
+and a subkey whose binding says it may sign data (key flag 0x02) is listed only with a valid back-signature (primary
+key binding 0x19, embedded in the binding, made by the subkey): without one a key could list someone else's signing
+subkey as its own. Revocations (0x20, 0x28, 0x30) are read carefully the other way round: every one that verifies
+counts, whatever its reason (subpacket 29, "no longer used" included), times or subpackets say."""
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidSignature
@@ -19,6 +29,11 @@ UNCHECKED = "unchecked"
 
 MAX_CHECKS = 100
 """The most self-signatures checked per key (a stored key is at most MAX_ARMOR long anyway)."""
+
+TIME_SLACK = 86_400
+"""Seconds a signature's creation time may lie before its key's or after now (clocks that differ)."""
+_FLAG_SIGN = 0x02
+_REVOCATIONS = (0x20, 0x28, 0x30)
 
 
 def _digest(hash_id, data: bytes) -> bytes | None:
@@ -219,9 +234,12 @@ def _newest(sigs):
     return best
 
 
-def verify(parts) -> Verified:
-    """The facts of a parsed key from its verified self-signatures only (the web's verifyKey)."""
-    from .keys import uid_mail
+def verify(parts, now: int | None = None) -> Verified:
+    """The facts of a parsed key from its verified self-signatures only (the web's verifyKey). now: seconds since
+    1970, for signatures that expired or are dated in the future."""
+    from .keys import PublicKeyError, signature_packet, uid_mail
+    if now is None:
+        now = int(time.time())
     primary = parts.primary
     key_id = primary.fp[-16:] if primary.version == 4 else primary.fp[:16]
 
@@ -235,6 +253,42 @@ def verify(parts) -> Verified:
 
     state = {"unchecked": False, "budget": MAX_CHECKS}
     pk_hashed = key_hashed(primary)
+
+    def usable(s, key) -> bool:
+        # what a verified signature must also meet to count (M17); revocations always count. key: the one that made it
+        if s.type in _REVOCATIONS:
+            return True
+        if s.created is None:
+            return False
+        if s.created + TIME_SLACK < key.created or s.created > now + TIME_SLACK:
+            return False
+        if s.sig_expiry and s.created + s.sig_expiry <= now:
+            return False
+        if s.critical_unknown:
+            state["unchecked"] = True
+            return False
+        return True
+
+    def back_signed(binding, sub, over: bytes) -> bool:
+        # a valid back-signature (0x19) by the subkey among the binding's embedded signatures
+        for raw in binding.embedded:
+            try:
+                s = signature_packet(raw)
+            except (PublicKeyError, IndexError, ValueError):
+                s = None
+            if s is None or s.type != 0x19:
+                continue
+            state["budget"] -= 1
+            if state["budget"] < 0:
+                state["unchecked"] = True
+                return False
+            r = verify_signature(s, sub, over)
+            if r == OK:
+                if usable(s, sub):
+                    return True
+            elif r == UNCHECKED:
+                state["unchecked"] = True
+        return False
 
     def valid(sigs, types, over: bytes):
         out = []
@@ -252,7 +306,8 @@ def verify(parts) -> Verified:
                 continue
             r = verify_signature(s, primary, over)
             if r == OK:
-                out.append(s)
+                if usable(s, primary):
+                    out.append(s)
             elif r == UNCHECKED:
                 state["unchecked"] = True
         return out
@@ -272,12 +327,18 @@ def verify(parts) -> Verified:
         certs.append(cert)
     bound = []
     for sub in parts.subkeys:
-        ok = valid(sub.sigs, (0x18, 0x28), pk_hashed + key_hashed(sub.key))
-        if any(s.type == 0x18 for s in ok) and not any(s.type == 0x28 for s in ok):
-            bound.append((sub.key, _newest([s for s in ok if s.type == 0x18])))
+        over = pk_hashed + key_hashed(sub.key)
+        ok = valid(sub.sigs, (0x18, 0x28), over)
+        if any(s.type == 0x28 for s in ok):
+            continue
+        # the newest binding that stands: one that lets the subkey sign needs the subkey's back-signature
+        binding = _newest([s for s in ok if s.type == 0x18 and (not (s.flags or 0) & _FLAG_SIGN or back_signed(s, sub.key, over))])
+        if binding is not None:
+            bound.append((sub.key, binding))
     uid_sig = _newest(certs)
-    # v6 keys keep their expiry on the direct-key signature (RFC 9580 §5.2.3.7); else the newest user ID certification
-    source = direct if primary.version == 6 and direct is not None and direct.expiry is not None else (uid_sig or direct)
+    # v6 keys keep their expiry on the direct-key signature only (RFC 9580 §5.2.3.7): without one nothing confirms it,
+    # whatever a user ID certification says (security review 2026-12-15, W16); else the newest certification
+    source = direct if primary.version == 6 else (uid_sig or direct)
     hash_sig = _newest(certs + ([direct] if direct else [])) or _newest([b for _, b in bound])
     expiry = source.expiry if source is not None else None
     return Verified(

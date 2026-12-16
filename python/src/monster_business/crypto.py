@@ -49,8 +49,28 @@ def unb64url(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
 def to_json(value) -> bytes:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    """JSON as the other clients write it. A lone surrogate in a string (JSON can carry one as an escape) is written
+    as that escape again, as JavaScript's JSON.stringify does: it must never make a list unwritable (M6)."""
+    text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        return _SURROGATE.sub(lambda m: "\\u%04x" % ord(m.group()), text).encode("utf-8")
+
+
+def well_formed(value):
+    """A copy with every lone surrogate in a string replaced by U+FFFD: what is handed to the caller can be encoded."""
+    if isinstance(value, str):
+        return value if value.isascii() else _SURROGATE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {well_formed(k): well_formed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [well_formed(v) for v in value]
+    return value
 
 
 def _finite(text: str) -> float:
@@ -64,9 +84,84 @@ def _no_constant(name: str):
     raise ValueError("not JSON: " + name)
 
 
+# How deep JSON that others wrote may nest (the app's Json.MAX_DEPTH; security review 2026-12-15, M1/M7): real data
+# stays far below (the list about 6, a view about 7 levels).
+MAX_DEPTH = 16
+
+
+def json_shallow(text: str, max_depth: int = MAX_DEPTH) -> bool:
+    """True if text is plain JSON nested at most max_depth levels, checked without recursion before any parser sees it
+    (the app's Json.shallow, the same rules): strings only in double quotes and only where a value or key starts,
+    outside strings only JSON's punctuation, numbers and the letters of true, false and null."""
+    depth, last, i, n = 0, " ", 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            if last not in " {[,:":
+                return False
+            i += 1
+            while True:
+                if i >= n:
+                    return False
+                s = text[i]
+                if s == "\\":
+                    i += 1
+                elif s == '"':
+                    break
+                i += 1
+            last = '"'
+        elif ch in "{[":
+            if last not in " {[,:":
+                return False
+            depth += 1
+            if depth > max_depth:
+                return False
+            last = ch
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                return False
+            last = ch
+        elif ch in ",:":
+            last = ch
+        elif ch in " \n\r\t":
+            pass
+        elif "0" <= ch <= "9" or "a" <= ch <= "z" or ch in "E+-.":
+            if last in '"}]':
+                return False
+            last = "x"
+        else:
+            return False
+        i += 1
+    return depth == 0
+
+
+def _plain(value) -> None:
+    """Refuses what the other clients cannot hold: whole numbers beyond 64 bits. Walks without recursion."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+        elif isinstance(v, int) and not isinstance(v, bool) and not -(1 << 63) <= v < (1 << 64):
+            raise ValueError("a number out of range")
+
+
 def from_json(data: bytes):
-    """JSON as the other clients read it: numbers out of range (1e400) and NaN/Infinity are refused, not infinite."""
-    return json.loads(data.decode("utf-8"), parse_float=_finite, parse_constant=_no_constant)
+    """JSON as the other clients read it: numbers out of range (1e400, whole numbers beyond 64 bits) and NaN/Infinity
+    are refused, not infinite; so is JSON nested deeper than MAX_DEPTH (ValueError). A lone surrogate in a string is
+    kept (to_json writes it back as it came)."""
+    text = data.decode("utf-8")
+    if not json_shallow(text):
+        raise ValueError("JSON not plain or nested too deep")
+    try:
+        value = json.loads(text, parse_float=_finite, parse_constant=_no_constant)
+    except RecursionError:
+        raise ValueError("JSON nested too deep") from None
+    _plain(value)
+    return value
 
 
 # ---------------------------------------------------------------------- primitives (§2.2)

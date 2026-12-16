@@ -3,22 +3,29 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 
 from .crypto import (BUNDLE, Identity, SecurityError, aead_open, aead_seal, b64, b64url, derive, fingerprint, from_json,
                      to_json, unb64, verify_rotation)
+from . import inboxrules as rules
 from .http import ApiError
 
 log = logging.getLogger("monster_business")
 
-PARTS = ("out", "in", "req", "sent", "inv", "pb", "pbr", "pbx", "dlg", "dlr", "dla", "oxk", "sbw")
+PARTS = ("out", "in", "req", "sent", "inv", "pb", "pbr", "pbx", "dlg", "dlr", "dla", "oxk", "sbw", "dli", "pbi")
 EVENT_MAX_AGE = 180 * 86400000
 EVENTS_KEPT = 1000
+MAX_TIME = 2 ** 53
 _CHANGED = 5
-_DR_ID = re.compile(r"[A-Za-z0-9_-]{12,32}")
+_own_requests: dict = {}  # (account, data request id) -> is it this account's (asked once)
+
+
+def _transient(e: Exception) -> bool:
+    """A failure that says nothing about what was asked (network, 5xx, 429): ask again another time."""
+    return not (isinstance(e, ApiError) and 400 <= e.status < 500 and e.status != 429)
 
 
 def drop_seeds(lst: dict) -> bool:
@@ -98,7 +105,8 @@ class Lists:
                 lst[part] = []
         if not isinstance(lst.get("fps"), dict):
             lst["fps"] = {}
-        return lst
+        # what waits for the account: cleaned and capped, also what was stored before these rules (§5.3)
+        return rules.tidy(lst, now_ms())
 
     @staticmethod
     def _needs_books(lst: dict) -> bool:
@@ -214,60 +222,59 @@ class Lists:
 
     # ------------------------------------------------------------------ the inbox (§5.3)
 
-    @staticmethod
-    def _clean_dr(v):
-        if not isinstance(v, dict) or not _DR_ID.fullmatch(_s(v.get("id"))):
-            return None
-        out = {"id": _s(v.get("id"))}
-        if v.get("ref") is not None:
-            out["ref"] = _s(v.get("ref"))[:64]
-        f = []
-        for x in [x for x in v.get("f") or [] if isinstance(x, dict)][:20]:
-            level = x.get("l", 0)
-            f.append({"t": _s(x.get("t"))[:16], "e": None if x.get("e") is None else _s(x.get("e"))[:64],
-                      "l": level if isinstance(level, int) else 0, "s": _s(x.get("s"))[:16]})
-        out["f"] = f
-        return out
+    def _apply(self, lst: dict, e: dict, sender: str, requests=frozenset(), now: int | None = None) -> bool:
+        """Merges one event by the inbox rules (inboxrules.py): cleaned first, only what the account asked for.
+        requests: the ids of data requests that are the account's own. Always True: the entry leaves the inbox."""
+        now = now_ms() if now is None else now
+        event = rules.clean(e, now)
+        if event is not None:
+            rules.apply(lst, event, sender, now, self.user, None, requests)
+        return True
 
-    def _apply(self, lst: dict, e: dict, sender: str) -> bool:
-        """Merges one event; False for events a company client leaves to the web portal (they stay in the inbox)."""
-        kind = e.get("type")
-        if kind == "shared":
-            if _s(e.get("o")) != sender:
-                return True
-            sent = next((x for x in entries(lst, "sent") if _s(x.get("o")) == sender), None)
-            known = next((x for x in entries(lst, "in") if _s(x.get("m")) == _s(e.get("m"))), None)
+    def _sender_keys(self, lst: dict, ids) -> tuple:
+        """The senders' keys; a sender whose lookup fails does not stop the others (later: their entries stay)."""
+        wanted = sorted(set(ids))
+        try:
+            return self.keys(lst, wanted), set()
+        except Exception as e:  # noqa: BLE001
+            log.warning("The senders are looked up one by one: %s", type(e).__name__)
+        found, later = {}, set()
+        for i in wanted:
+            try:
+                found.update(self.keys(lst, [i]))
+            except Exception as e:  # noqa: BLE001 - refused for this sender (4xx): its entries are dropped
+                if _transient(e):
+                    later.add(i)
+        return found, later
+
+    def _my_requests(self, ids) -> tuple:
+        """Of these data request ids, those of this account, and those that could not be asked now (later). The
+        public route names the company a request belongs to (PROTOCOL.md §5.3)."""
+        mine, later = set(), set()
+        for i in set(ids):
+            known = _own_requests.get((self.user, i))
             if known is None:
-                entry = {"m": _s(e.get("m")), "o": sender, "c": _s(e.get("c"))}
-                if sent is not None and isinstance(sent.get("b"), list):
-                    entry["b"] = list(sent["b"])
-                dr = self._clean_dr(e.get("dr"))
-                if dr is not None:
-                    entry["dr"] = dr
-                lst["in"].append(entry)
-            elif _s(known.get("o")) == sender:
-                dr = self._clean_dr(e.get("dr"))
-                if dr is not None:
-                    known["dr"] = dr
-            if sent is not None and _s(sent.get("sg")) and not any(_s(x.get("o")) == sender for x in entries(lst, "sbw")):
-                lst["sbw"].append({"o": sender, "g": _s(sent.get("sg")), "c": _s(e.get("c"))})
-            lst["sent"] = [x for x in lst["sent"] if not (isinstance(x, dict) and _s(x.get("o")) == sender)]
-            return True
-        if kind == "removed":
-            entry = next((x for x in entries(lst, "in") if _s(x.get("m")) == _s(e.get("m"))), None)
-            if entry is not None and _s(entry.get("o")) == sender:
-                lst["in"].remove(entry)
-                if not isinstance(lst.get("nts"), list):
-                    lst["nts"] = []
-                ref = (entry.get("dr") or {}).get("ref") if isinstance(entry.get("dr"), dict) else None
-                lst["nts"].append({"m": _s(entry.get("m")), "o": sender, "ref": ref, "c": now_iso()})
-            return True
-        return False
+                try:
+                    r = from_json(self.t.get("/api/business/request?id=" + urllib.parse.quote(i, safe="")))
+                    request = r.get("request") if isinstance(r, dict) else None
+                    known = isinstance(request, dict) and request.get("u") == self.user
+                    _own_requests[(self.user, i)] = known
+                except Exception as e:  # noqa: BLE001
+                    if _transient(e):
+                        later.add(i)
+                        continue
+                    known = _own_requests[(self.user, i)] = False
+            if known:
+                mine.add(i)
+        return mine, later
 
     @staticmethod
     def _fresh(lst: dict, e: dict, now: int) -> bool:
         i, t = e.get("i"), e.get("t")
-        if not isinstance(i, str) or not i or isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+        if not isinstance(i, str) or not i or isinstance(t, bool) or not isinstance(t, (int, float)):
+            return False
+        # a time is a number a double holds exactly (a huge whole number would overflow isfinite: M6)
+        if isinstance(t, int) and abs(t) > MAX_TIME or isinstance(t, float) and (not math.isfinite(t) or abs(t) > MAX_TIME):
             return False
         if isinstance(lst.get("ev"), dict) and i in lst["ev"]:
             return False
@@ -287,39 +294,49 @@ class Lists:
         lst["ev"] = dict(kept)
 
     def _merge(self, lst: dict, inbox) -> list:
+        """Opens the inbox entries and merges them (§5.3); returns the ids to delete with the next write. Everything
+        about one entry happens inside one guard: a bad entry is dropped (put on the list of applied ones) and never
+        stops the others or the pull (security review 2026-12-15, M1, M6)."""
         context = "inbox:" + self.user
+        now = now_ms()
         applied, opened = [], []
-        for entry in inbox or []:
+        for entry in inbox if isinstance(inbox, list) else []:
+            eid = entry.get("id") if isinstance(entry, dict) else None
             try:
                 o = self.open_box(lst, context, unb64(entry["data"]))
-                event = from_json(o.plaintext)
-                if not isinstance(event, dict):
+                event = rules.read(o.plaintext, now)
+                if event is None or eid is None:
                     raise SecurityError("not an event")
-                opened.append((entry["id"], o, event))
-            except Exception:  # noqa: BLE001 - unreadable: dropped
-                log.warning("An inbox entry is not readable, dropped")
-                applied.append(entry.get("id"))
-        senders = self.keys(lst, [_s(ev.get("f")) for _, _, ev in opened])
-        now = now_ms()
+                opened.append((eid, o, event))
+            except Exception as x:  # noqa: BLE001 - unreadable: dropped
+                log.warning("An inbox entry is not readable, dropped: %s", type(x).__name__)
+                if eid is not None:
+                    applied.append(eid)
+        if not opened:
+            return applied
+        senders, lookup_later = self._sender_keys(lst, [ev["f"] for _, _, ev in opened])
+        answers = [ev["dr"]["id"] for _, _, ev in opened if ev["type"] == "shared" and ev.get("dr")]
+        mine, request_later = self._my_requests(answers) if answers else (set(), set())
         for eid, o, ev in opened:
-            sender = _s(ev.get("f"))
-            k = senders.get(sender)
-            if k is not None and k.changed:
-                continue  # a changed key: waits in the inbox until someone confirms it
             try:
+                sender = ev["f"]
+                if sender in lookup_later:
+                    continue
+                k = senders.get(sender)
+                if k is not None and k.changed:
+                    continue  # a changed key: waits in the inbox until someone confirms it
                 if k is None:
                     raise SecurityError("unknown sender")
                 o.verified_by(k.bundle, context)
-            except SecurityError:
-                log.warning("An inbox entry is not from its sender, dropped")
-                applied.append(eid)
-                continue
-            if not self._fresh(lst, ev, now):
-                log.warning("An inbox entry was merged before or is too old, dropped")
-                applied.append(eid)
-                continue
-            if self._apply(lst, ev, sender):
+                if not self._fresh(lst, ev, now):
+                    raise SecurityError("merged before or too old")
+                if ev.get("dr") and ev["dr"]["id"] in request_later:
+                    continue  # whose data request it answers is not known yet
+                rules.apply(lst, ev, sender, now, self.user, None, mine)
                 self._remember(lst, ev, now)
+                applied.append(eid)
+            except Exception as x:  # noqa: BLE001 - also a damaged signature, RecursionError, OverflowError
+                log.warning("An inbox entry is dropped: %s", type(x).__name__)
                 applied.append(eid)
         return applied
 
@@ -335,6 +352,10 @@ class Lists:
             if change is not None:
                 change(lst)
             self._normalize_books(lst)
+            # the list always fits the server's limit: what others queued and nobody decided on goes first (M2)
+            rules.tidy(lst, now_ms())
+            if not rules.fit(lst, lambda x: len(to_json(x))):
+                raise ApiError(409, "list_full")
             drop_seeds(lst)  # no identity seeds in the list (oxk instead)
             lst["lv"] = (lst.get("lv") if isinstance(lst.get("lv"), int) else 0) + 1
             data = b64(aead_seal(self._key, to_json(lst), self._aad))

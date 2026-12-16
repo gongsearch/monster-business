@@ -35,6 +35,23 @@ object Photos {
 
     fun normalize(data: ByteArray): ByteArray? = normalizer(data)
 
+    /**
+     * Draws an image anew, at most [side] pixels on its long side (JPEG, no metadata); null if it does not decode.
+     * Set by the app; where there is none (unit tests, the proxy, which re-encodes on its own in OwnWrites) the
+     * storing functions take the bytes as they come.
+     */
+    @Volatile
+    var stripper: ((ByteArray, Int) -> ByteArray?)? = null
+
+    /**
+     * What the storing functions seal: the image without metadata, whoever the caller is (security review 2026-12-15,
+     * W19: a camera file passed through would hand its GPS position to every recipient). Refused if it does not decode.
+     */
+    fun stripped(data: ByteArray, side: Int): ByteArray {
+        val strip = stripper ?: return data
+        return strip(data, side) ?: throw refuse(415, "unsupported_image")
+    }
+
     /** Stores an image as a new photo; returns its reference. */
     fun storePhoto(c: Ctx, data: ByteArray, type: String = JPEG): JSONObject {
         val id = UUID.randomUUID().toString()
@@ -55,7 +72,10 @@ object Photos {
     /** The upload of the photo editor: without a group the account's photo. */
     fun upload(c: Ctx, data: ByteArray, mimeType: String, groupId: String?): JSONObject {
         if (data.size > MAX_BYTES) throw refuse(415, "unsupported_image")
-        val type = if (mimeType == "image/png") "image/png" else JPEG
+        val drawn = stripper != null
+        @Suppress("NAME_SHADOWING") val data = stripped(data, 1440)
+        if (data.size > MAX_BYTES) throw refuse(415, "unsupported_image")
+        val type = if (!drawn && mimeType == "image/png") "image/png" else JPEG
         val groups = Store.loadGroups(c)
         val state = Store.loadProfile(c)
         if (groupId.isNullOrEmpty()) {

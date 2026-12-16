@@ -30,7 +30,7 @@ internal class Http(baseUrl: String) : Transport {
         val request = builder(path).header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build()
         val text = String(send(request), Charsets.UTF_8)
-        return if (text.isBlank()) JSONObject() else JSONObject(text)
+        return if (text.isBlank()) JSONObject() else monster.mycontact.android.e2e.Json.parse(text)
     }
 
     /** A GET (public JSON such as the attestation key). */
@@ -66,7 +66,7 @@ internal class Http(baseUrl: String) : Transport {
             val status = response.statusCode()
             if (status >= 400) {
                 val text = String(response.body(), Charsets.UTF_8)
-                val json = try { JSONObject(text) } catch (e: JSONException) { null }
+                val json = try { monster.mycontact.android.e2e.Json.parse(text) } catch (e: JSONException) { null }
                 throw ApiException(status, json?.optString("error")?.ifEmpty { null }, json)
             }
             return response.body()

@@ -1,5 +1,6 @@
 package monster.mycontact.business
 
+import monster.mycontact.android.api.ApiException
 import monster.mycontact.android.e2e.B64
 import monster.mycontact.android.e2e.Json
 import monster.mycontact.android.e2e.ListMarks
@@ -85,6 +86,22 @@ class BusinessVectorsTest {
             val got = JSONArray(Withdrawals.withdrawn(previous, current).map { it.toJson() })
             assertEquals(name, Json.canonical(case.getJSONArray("expect")), Json.canonical(got))
             assertEquals(name, Json.canonical(case.getJSONObject("next")), Json.canonical(Withdrawals.next(previous, current)))
+        }
+    }
+
+    /** The same with the keyed state (§8.1, security review 2026-12-15 M21): hashes under the state key, kept as vk. */
+    @Test
+    fun withdrawnKeyed() {
+        val section = JSONObject(file.readText()).getJSONObject("withdrawnKeyed")
+        val key = Withdrawals.stateKey(unhex(section.getString("accountKeyHex")))
+        assertEquals(section.getString("stateKeyHex"), hex(key))
+        for (case in Json.objects(section.getJSONArray("cases"))) {
+            val name = case.getString("name")
+            val previous = case.optJSONObject("previous")
+            val current = case.getJSONObject("current")
+            val got = JSONArray(Withdrawals.withdrawn(previous, current, key).map { it.toJson() })
+            assertEquals(name, Json.canonical(case.getJSONArray("expect")), Json.canonical(got))
+            assertEquals(name, Json.canonical(case.getJSONObject("next")), Json.canonical(Withdrawals.next(previous, current, key)))
         }
     }
 
@@ -331,6 +348,8 @@ class BusinessVectorsTest {
 
         val o = JSONObject()
         o.put("withdrawn", JSONObject(WITHDRAWN))
+        // the keyed cases carry no keys of the scenario: kept as they are (made once with the Python port)
+        if (file.exists()) JSONObject(file.readText()).optJSONObject("withdrawnKeyed")?.let { o.put("withdrawnKeyed", it) }
         o.put("about", "Test vectors of monster-business/PROTOCOL.md, version 1.3 (attestation statements of version 2, individual mail addresses, withdrawn values). All keys are random and belong to nobody. " +
             "Binary values: base64 (standard, with padding) unless the name ends in Hex or Url (base64url without padding).")
         o.put("by", "monster-business " + MonsterBusiness.VERSION)
@@ -421,7 +440,8 @@ class BusinessVectorsTest {
                         .put("keyVersion", 1).put("viewVersion", 1).put("updated", "2026-12-01T08:00:01Z")) } })
                 .put("views", JSONObject().put(viewId, JSONObject().put("data", B64.enc(viewBlob)).put("keyVersion", 1).put("version", 1))
                     .also { vs -> sharers.forEach { vs.put(it.viewId, JSONObject().put("data", B64.enc(it.viewBlob)).put("keyVersion", 1).put("version", 1)) } })
-                .put("verifyKey", verifyKey))
+                .put("verifyKey", verifyKey)
+                .put("requests", JSONObject().put(requestId, JSONObject().put("request", JSONObject().put("u", companyId)))))
             .put("expect", JSONObject()
                 .put("pull", JSONObject().put("customers", JSONArray().also { a -> sharers.forEach { a.put(it.customer) } }.put(customer))
                     .put("removed", JSONArray().put(JSONObject().put("userId", benId).put("ref", "K-1002"))))
@@ -600,6 +620,7 @@ class BusinessVectorsTest {
         private val mailboxes = state.getJSONObject("mailboxes")
         private val views = state.getJSONObject("views")
         private val verifyKey = state.getJSONObject("verifyKey")
+        private val requests: JSONObject? = state.optJSONObject("requests")
         val consents = mutableListOf<JSONObject>()
         val applied = mutableListOf<String>()
 
@@ -610,6 +631,10 @@ class BusinessVectorsTest {
         }
 
         fun get(path: String): ByteArray {
+            // whose data request it is (PROTOCOL.md §5.3): the public route, 404 for one the server does not know
+            if (path.startsWith("/api/business/request?id=")) {
+                return (requests?.optJSONObject(path.substringAfter("=")) ?: throw ApiException(404, "data_request_not_found")).toString().toByteArray()
+            }
             assertEquals("/api/verify/key", path)
             return verifyKey.toString().toByteArray()
         }

@@ -24,6 +24,8 @@ import org.junit.Test
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
+import java.time.Instant
+import monster.mycontact.crypto.Kdf
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.SecureRandom
@@ -124,6 +126,90 @@ class BusinessHardeningTest {
         assertEquals(listOf("K-1002"), refs(got))
         assertTrue(Json.objects(got.getJSONArray("customers")).none { it.getString("userId") == carlId })
         assertTrue("inf" in s.applied)
+    }
+
+    // ------------------------------------------------------------------ the inbox rules (security review 2026-12-15, M1 M2 M3)
+
+    private fun stranger(s: Stand): Pair<Identity, String> {
+        val who = Identity.fromSeed(bytes(32))
+        val id = UUID.randomUUID().toString()
+        s.keys.put(id, B64.enc(who.bundle().encoded()))
+        return who to id
+    }
+
+    private fun post(s: Stand, from: Identity, id: String, text: String) {
+        s.inbox.add(JSONObject().put("id", id).put("data", B64.enc(Box.sealSigned(from, company.bundle(), "inbox:$companyId", text.toByteArray()))))
+    }
+
+    private fun shared(user: String, dr: String? = null, more: String = "") =
+        """{"c":"2026-12-15T11:00:00Z","f":"$user","i":"${B64.url(bytes(12))}","m":"${UUID.randomUUID()}","o":"$user","t":4102444800000,"type":"shared"""" +
+            (if (dr != null) ""","dr":{"id":"$dr","ref":"K-9","f":[]}""" else "") + more + "}"
+
+    private fun sharers(s: Stand) = Json.objects(list(s).getJSONArray("in")).map { it.getString("o") }
+
+    @Test
+    fun onlyWhatWasAskedForBecomesACustomer() {
+        val s = stand()
+        val (who, id) = stranger(s)
+        post(s, who, "plain", shared(id)) // nobody asked
+        post(s, who, "other", shared(id, "rq_kotlin_someone_else")) // the answer to another company's request
+        post(s, who, "unknown", shared(id, "rq_kotlin_nobody_knows")) // 404
+        s.requests!!.put("rq_kotlin_someone_else", JSONObject().put("request", JSONObject().put("u", UUID.randomUUID().toString())))
+        assertEquals(listOf("K-1002"), refs(pull(s)))
+        assertTrue(id !in sharers(s))
+        assertTrue(s.applied.containsAll(listOf("plain", "other", "unknown"))) // dropped, not kept
+        // the answer to a request of this company
+        s.requests.put("rq_kotlin_this_is_mine", JSONObject().put("request", JSONObject().put("u", companyId)))
+        post(s, who, "mine", shared(id, "rq_kotlin_this_is_mine", ""","extra":{"dropped":1}"""))
+        pull(s)
+        val entry = Json.objects(list(s).getJSONArray("in")).first { it.getString("o") == id }
+        assertEquals("K-9", entry.getJSONObject("dr").getString("ref"))
+        assertTrue(!entry.has("extra"))
+    }
+
+    @Test
+    fun aRequestLookupThatFailsForNowKeepsTheEntry() {
+        val s = stand()
+        val (who, id) = stranger(s)
+        s.requests!!.put("rq_kotlin_asked_later", JSONObject().put("request", JSONObject().put("u", companyId)))
+        post(s, who, "later", shared(id, "rq_kotlin_asked_later"))
+        s.getFails = java.io.IOException("no network")
+        pull(s)
+        assertTrue(id !in sharers(s))
+        assertTrue("later" !in s.applied)
+        s.getFails = null
+        pull(s)
+        assertTrue(id in sharers(s))
+        assertTrue("later" in s.applied)
+    }
+
+    @Test
+    fun noEntryStopsAPull() {
+        val s = stand()
+        val (who, id) = stranger(s)
+        post(s, who, "deep", """{"x":""" + "[".repeat(3000) + "]".repeat(3000) + "}")
+        post(s, who, "long", shared(id, more = ""","x":"${"y".repeat(9000)}""""))
+        post(s, who, "array", "[1]")
+        post(s, who, "null", "null")
+        post(s, who, "proto", """{"type":"shared","f":"constructor","i":"a","t":1}""")
+        post(s, who, "type", shared(id).replace("\"shared\"", "\"no_such_type\""))
+        post(s, who, "time", shared(id).replace("4102444800000", "9".repeat(400)))
+        assertEquals(listOf("K-1002"), refs(pull(s)))
+        assertTrue(s.applied.containsAll(listOf("deep", "long", "array", "null", "proto", "type", "time")))
+        assertTrue(id !in sharers(s))
+    }
+
+    @Test
+    fun whatWaitsIsCappedWhenTheListIsWritten() {
+        val s = stand()
+        val l = list(s).put("pbr", JSONArray()).put("dlr", JSONArray())
+        for (i in 0 until 300) l.getJSONArray("pbr").put(JSONObject().put("pb", UUID.randomUUID().toString()).put("r", UUID.randomUUID().toString()).put("nm", "x".repeat(5000)))
+        for (i in 0 until 40) l.getJSONArray("dlr").put(JSONObject().put("r", UUID.randomUUID().toString()).put("nm", "boss").put("p", JSONArray().put("access")))
+        putList(s, l)
+        pull(s) // the inbox of the scenario makes it write
+        val after = list(s)
+        assertEquals(0, after.getJSONArray("pbr").length()) // none came through a link of the account
+        assertEquals(0, after.getJSONArray("dlr").length())
     }
 
     // ------------------------------------------------------------------ B21: only the customer signs a mailbox key
@@ -460,6 +546,62 @@ class BusinessHardeningTest {
         }
     }
 
+    // ------------------------------------------------------------------ security review 2026-12-15: M19, M22, M9
+
+    @Test
+    fun webhookOnceAndNeverUnsigned() {
+        fun call(): Pair<ByteArray, String> {
+            val body = """{"type":"update","at":"${Instant.now()}","n":"${B64.url(bytes(6))}"}""".toByteArray()
+            return body to Kdf.hmacSha256("s3cret".toByteArray(), body).joinToString("") { "%02x".format(it) }
+        }
+        val (body, sig) = call()
+        expectFailure { Webhooks.verify("", body, Kdf.hmacSha256(ByteArray(0), body).joinToString("") { "%02x".format(it) }) }
+        val seen = Webhooks.Seen()
+        assertTrue(seen.verify("s3cret", body, sig))
+        assertTrue(!seen.verify("s3cret", body, sig)) // the replay
+        assertTrue(Webhooks.verify("s3cret", body, sig)) // the plain check still takes it
+        val (other, otherSig) = call()
+        assertTrue(!seen.verify("s3cret", other, sig))
+        assertTrue(seen.verify("s3cret", other, otherSig))
+        val small = Webhooks.Seen(java.time.Duration.ofMinutes(10), 2)
+        repeat(5) { call().let { (b, s) -> assertTrue(small.verify("s3cret", b, s)) } }
+    }
+
+    /** The bridge says only that it runs to a caller without the token, and reads no body from one. */
+    @Test
+    fun bridgeHealthWithoutToken() {
+        val dir = Files.createTempDirectory("bridge").toFile()
+        val token = B64.url(bytes(32))
+        val bridge = Bridge("mcm_xxxxxxxxxxxx." + B64.url(bytes(32)), "http://127.0.0.1:9", token, File(dir, "state"))
+        val http = bridge.start("127.0.0.1", 0)
+        try {
+            fun health(auth: String?): JSONObject {
+                val c = URI.create("http://127.0.0.1:${http.address.port}/health").toURL().openConnection() as HttpURLConnection
+                auth?.let { c.setRequestProperty("Authorization", "Bearer $it") }
+                assertEquals(200, c.responseCode)
+                return JSONObject(c.inputStream.use { String(it.readAllBytes()) })
+            }
+            assertEquals("""{"ok":true}""", health(null).toString())
+            assertEquals("""{"ok":true}""", health("wrong").toString())
+            assertTrue(health(token).has("version"))
+            val c = URI.create("http://127.0.0.1:${http.address.port}/pull").toURL().openConnection() as HttpURLConnection
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setFixedLengthStreamingMode(8L * 1024 * 1024)
+            // refused before the body is read: the answer comes although nothing of the 8 MiB was sent
+            val status = try {
+                c.outputStream.write(ByteArray(16))
+                c.responseCode
+            } catch (e: java.io.IOException) {
+                401 // the connection was closed on the unread body: refused as well
+            }
+            assertEquals(401, status)
+        } finally {
+            bridge.stop()
+            dir.deleteRecursively()
+        }
+    }
+
     /** The stand-in over HTTP on 127.0.0.1 (the bridge takes a server address). */
     private fun serve(s: Stand): com.sun.net.httpserver.HttpServer {
         val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
@@ -569,12 +711,20 @@ class BusinessHardeningTest {
         val mailboxes: JSONObject = state.getJSONObject("mailboxes")
         val views: JSONObject = state.getJSONObject("views")
         private val verifyKey = state.getJSONObject("verifyKey")
+        val requests: JSONObject? = state.optJSONObject("requests")
         val consents = mutableListOf<JSONObject>()
         val applied = mutableListOf<String>()
         val calls = mutableListOf<String>()
         val fail = HashMap<String, Exception>()
 
+        var getFails: Exception? = null
+
         fun get(path: String): ByteArray {
+            getFails?.let { if (path.startsWith("/api/business/request")) throw it }
+            // whose data request it is (PROTOCOL.md §5.3): the public route, 404 for one the server does not know
+            if (path.startsWith("/api/business/request?id=")) {
+                return (requests?.optJSONObject(path.substringAfter("=")) ?: throw ApiException(404, "data_request_not_found")).toString().toByteArray()
+            }
             assertEquals("/api/verify/key", path)
             return verifyKey.toString().toByteArray()
         }

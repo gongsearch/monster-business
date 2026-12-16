@@ -8,8 +8,13 @@ import java.util.concurrent.ConcurrentHashMap
  * Values a customer withdrew (PROTOCOL.md §8.1): a pull returns full cards, so a value the customer took out of what the
  * company sees is simply missing from the next one. This compares a pull with the state the previous one left: per
  * customer a fingerprint of the card, holding only the entry ids, the name parts given, the addresses of individual
- * mail entries (al: 1), a short hash of each value (a value replaced under the same id is withdrawn too) and which
+ * mail entries (al: 1), a short keyed hash of each value (a value replaced under the same id is withdrawn too) and which
  * dates had a year, never the whole card.
+ *
+ * The hashes are HMAC-SHA256 under a key derived from the account key ([stateKey]; security review 2026-12-15, M21):
+ * whoever reads the state file or a backup of it cannot confirm a guessed birthday, phone number or IBAN from it. They
+ * are kept as `vk`; a state of library 1.7.0 or older has plain SHA-256 prefixes in `v`, which are compared once more
+ * and replaced by the next state.
  *
  * The business terms (clause 3.1) ask the company to delete a withdrawn value within the agreed time.
  */
@@ -32,12 +37,20 @@ object Withdrawals {
     /** What is not the value of an entry: its id, type, label, marks and attestations (a changed type withdraws nothing). */
     private val NOT_VALUE = listOf("id", "t", "l", "pf", "al", "vf", "g", "gy")
 
-    /** A value's short hash: SHA-256 of its canonical JSON (an entry without NOT_VALUE), the first 16 hex digits. */
-    private fun hash(value: Any?): String {
+    /**
+     * A value's short hash, the first 16 hex digits: HMAC-SHA256 under [key] of its canonical JSON (an entry without
+     * NOT_VALUE); without a key the plain SHA-256 of the earlier form.
+     */
+    private fun hash(value: Any?, key: ByteArray?): String {
         val v = if (value is JSONObject) JSONObject(value.toString()).also { o -> NOT_VALUE.forEach { o.remove(it) } } else value
-        val d = java.security.MessageDigest.getInstance("SHA-256").digest(canonical(v).toByteArray(Charsets.UTF_8))
+        val text = canonical(v).toByteArray(Charsets.UTF_8)
+        val d = if (key != null) monster.mycontact.crypto.Kdf.hmacSha256(key, text) else java.security.MessageDigest.getInstance("SHA-256").digest(text)
         return d.take(8).joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
+
+    /** The key of the state's hashes for an account: derived from the account key, purpose "withdrawn-state" (PROTOCOL.md §8.1). */
+    @JvmStatic
+    fun stateKey(accountKey: ByteArray): ByteArray = monster.mycontact.crypto.AccountKeys.derive(accountKey, "withdrawn-state")
 
     /** JSON with sorted keys at every level, as JavaScript's JSON.stringify writes it (the Python port's canonical). */
     private fun canonical(value: Any?): String = monster.mycontact.android.e2e.Json.canonical(value)
@@ -59,6 +72,14 @@ object Withdrawals {
         }
     }
 
+    /** One customer's fingerprint on its own: a card that breaks it (nested too deep, too large) must not stop the others (M7). */
+    private fun safe(userId: String, work: () -> JSONObject): JSONObject? = try {
+        monster.mycontact.android.e2e.Json.guarded(work)
+    } catch (e: Exception) {
+        monster.mycontact.android.e2e.Log.w("monster-business", "A customer's card cannot be compared: " + e.javaClass.simpleName)
+        null
+    }
+
     private fun nonEmpty(v: Any?): String? = (v as? String)?.takeIf { it.isNotEmpty() }
 
     private fun aliased(e: JSONObject): Boolean = (e.opt("al") as? Number)?.let { it is Int && it == 1 } == true
@@ -71,18 +92,20 @@ object Withdrawals {
     /**
      * The fingerprint of a card (PROTOCOL.md §8.1): {m … cp: the ids (non-empty strings) of its entries, sorted; rh, aw:
      * ["rh"], ["aw"] when the card has one; n: the name parts with a non-empty string, in the order g f m p s c lf nn ad
-     * pg pf pr ab; al: {id: address} of the mail entries with al: 1; v: {kind: {id or name part: hash of its value}};
-     * y: the ids of e entries whose date has a year}. Empty parts are left out.
+     * pg pf pr ab; al: {id: address} of the mail entries with al: 1; vk: {kind: {id or name part: keyed hash of its
+     * value}} (without [key]: v, the plain hashes of the earlier form); y: the ids of e entries whose date has a year}.
+     * Empty parts are left out.
      */
     @JvmStatic
-    fun fingerprint(contact: JSONObject): JSONObject {
+    @JvmOverloads
+    fun fingerprint(contact: JSONObject, key: ByteArray? = null): JSONObject {
         val out = JSONObject()
         val v = JSONObject()
         for (list in LISTS) {
             val hashes = sortedMapOf<String, String>()
             for (e in entries(contact, list)) {
                 val id = nonEmpty(e.opt("id")) ?: continue
-                if (id !in hashes) hashes[id] = hash(e)
+                if (id !in hashes) hashes[id] = hash(e, key)
             }
             if (hashes.isNotEmpty()) {
                 out.put(list, JSONArray(hashes.keys.toList()))
@@ -93,15 +116,15 @@ object Withdrawals {
             val o = contact.opt(single) as? JSONObject ?: continue
             if (o.isEmpty) continue
             out.put(single, JSONArray(listOf(single)))
-            v.put(single, JSONObject().put(single, hash(o)))
+            v.put(single, JSONObject().put(single, hash(o, key)))
         }
         val n = contact.opt("n") as? JSONObject
         val parts = if (n == null) emptyList() else NAME.filter { nonEmpty(n.opt(it)) != null }
         if (parts.isNotEmpty()) {
             out.put("n", JSONArray(parts))
-            v.put("n", JSONObject().also { h -> for (part in parts) h.put(part, hash(n!!.opt(part))) })
+            v.put("n", JSONObject().also { h -> for (part in parts) h.put(part, hash(n!!.opt(part), key)) })
         }
-        if (!v.isEmpty) out.put("v", v)
+        if (!v.isEmpty) out.put(if (key != null) "vk" else "v", v)
         val years = entries(contact, "e").filter { nonEmpty(it.opt("id")) != null && (it.opt("d") as? String)?.let { d -> YEAR.containsMatchIn(d) } == true }
             .map { it.getString("id") }.toSortedSet()
         if (years.isNotEmpty()) out.put("y", JSONArray(years.toList()))
@@ -145,9 +168,13 @@ object Withdrawals {
      * per customer m … cp, rh, aw (ids sorted) and then n (g f m p s c lf nn ad pg pf pr ab). Reasons: removed;
      * replaced (a new individual address, with the old one; or a value changed under the same id, when the previous
      * state has its hash); reduced (a date whose year is now hidden).
+     *
+     * [key]: the key of the state's hashes ([stateKey]); a previous fingerprint without keyed hashes (vk) is compared by
+     * its plain ones (v). A customer whose card cannot be fingerprinted reports nothing (M7).
      */
     @JvmStatic
-    fun withdrawn(previous: JSONObject?, current: JSONObject): List<Withdrawn> {
+    @JvmOverloads
+    fun withdrawn(previous: JSONObject?, current: JSONObject, key: ByteArray? = null): List<Withdrawn> {
         if (previous == null) return emptyList()
         val at = current.opt("at") as? String
         val removed = removedIds(current)
@@ -155,10 +182,12 @@ object Withdrawals {
         for ((userId, contact) in customers(current)) {
             if (userId in removed || contact == null) continue
             val before = previous.opt(userId) as? JSONObject ?: continue
-            val now = fingerprint(contact)
+            // keyed hashes when the previous state has them (or no key is used); else its plain ones, once more
+            val keyed = key != null && before.opt("vk") is JSONObject
+            val now = safe(userId) { fingerprint(contact, if (keyed) key else null) } ?: continue
             val oldAddresses = before.opt("al") as? JSONObject ?: JSONObject()
-            val oldHashes = before.opt("v") as? JSONObject ?: JSONObject()
-            val newHashes = now.optJSONObject("v") ?: JSONObject()
+            val oldHashes = before.opt(if (keyed) "vk" else "v") as? JSONObject ?: JSONObject()
+            val newHashes = now.optJSONObject(if (keyed) "vk" else "v") ?: JSONObject()
             val oldYears = strings(before, "y").toSet()
             val newYears = strings(now, "y").toSet()
             /** A value changed under the same id (only when the previous state has its hash: older states have none). */
@@ -202,12 +231,14 @@ object Withdrawals {
      * one of [previous]; removed customers and those no longer in the result are dropped.
      */
     @JvmStatic
-    fun next(previous: JSONObject?, current: JSONObject): JSONObject {
+    @JvmOverloads
+    fun next(previous: JSONObject?, current: JSONObject, key: ByteArray? = null): JSONObject {
         val removed = removedIds(current)
         val out = JSONObject()
         for ((userId, contact) in customers(current)) {
             if (userId in removed) continue
-            val fp = if (contact != null) fingerprint(contact) else previous?.opt(userId) as? JSONObject
+            // a card that cannot be fingerprinted keeps the previous one, like an unavailable card
+            val fp = (if (contact != null) safe(userId) { fingerprint(contact, key) } else null) ?: previous?.opt(userId) as? JSONObject
             if (fp != null) out.put(userId, fp)
         }
         return out

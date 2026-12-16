@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
-from monster_business import ApiError, MemoryMarks, MonsterBusiness, SecurityError, next_state, verify_webhook, withdrawn
+from monster_business import ApiError, MemoryMarks, MonsterBusiness, SecurityError, next_state, state_key, verify_webhook, withdrawn
 from monster_business.client import merge_aliases
 from monster_business.crypto import (Identity, aead_open, attestation_level, b64, b64url, derive, domain_key, fingerprint, hkdf, match_key,
                                      norm, unb64, vf_hash)
@@ -66,6 +66,11 @@ class Stand:
         raise AssertionError("not a route of a company client: " + path)
 
     def get(self, path):
+        if path.startswith("/api/business/request?id="):  # whose data request it is (PROTOCOL.md §5.3)
+            found = self.s.get("requests", {}).get(path.split("=", 1)[1])
+            if found is None:
+                raise ApiError(404, "data_request_not_found")
+            return json.dumps(found).encode()
         assert path == "/api/verify/key"
         return json.dumps(self.s["verifyKey"]).encode()
 
@@ -201,6 +206,15 @@ class VectorsTest(unittest.TestCase):
         for case in self.v["withdrawn"]["cases"]:
             self.assertEqual(case["expect"], withdrawn(case["previous"], case["current"]), case["name"])
             self.assertEqual(canonical(case["next"]), canonical(next_state(case["previous"], case["current"])), case["name"])
+
+    def test_withdrawn_keyed(self):
+        """The keyed state (§8.1): hashes under the state key, kept as vk; a state of the earlier form once more."""
+        section = self.v["withdrawnKeyed"]
+        key = state_key(bytes.fromhex(section["accountKeyHex"]))
+        self.assertEqual(section["stateKeyHex"], key.hex())
+        for case in section["cases"]:
+            self.assertEqual(case["expect"], withdrawn(case["previous"], case["current"], key), case["name"])
+            self.assertEqual(canonical(case["next"]), canonical(next_state(case["previous"], case["current"], key)), case["name"])
 
     def test_withdrawn_in_a_pull(self):
         """The first pull reports none and stores the state; a state holding an entry the card no longer has reports it,

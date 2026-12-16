@@ -199,7 +199,7 @@ object CryptoPolicy {
             var cachedAt = 0L
             var highest: String? = null
             if (cache != null && cache.isFile) runCatching {
-                val c = JSONObject(cache.readText())
+                val c = Json.parse(cache.readText())
                 cachedAt = c.optLong("at")
                 highest = Json.str(c, "highest")
                 cachedFile = c.optJSONObject("file")
@@ -209,7 +209,7 @@ object CryptoPolicy {
             if (cached == null || cachedAt <= now - MAX_AGE_MS) {
                 val floor = higher(best.optString("version"), highest)
                 val fresh = try {
-                    val r = JSONObject(String(fetch("/api/crypto-policy"), Charsets.UTF_8))
+                    val r = Json.parse(fetch("/api/crypto-policy"))
                     verifyPolicy(r, bundle)?.let { it to r }
                 } catch (_: Exception) {
                     null // offline: the cached, checked policy stays

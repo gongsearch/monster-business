@@ -28,12 +28,14 @@ object Lists {
 
     fun json(value: Any): ByteArray = value.toString().toByteArray(Charsets.UTF_8)
 
-    fun parse(data: ByteArray): JSONObject = JSONObject(String(data, Charsets.UTF_8))
+    /** Parses JSON others may have written (inbox events, views, keys, names): plain and at most Json.MAX_DEPTH deep (M1). */
+    fun parse(data: ByteArray): JSONObject = Json.parse(data)
 
     private fun normalized(list: JSONObject): JSONObject {
-        for (part in PARTS + listOf("pb", "pbr", "pbx", "dlg", "dlr", "dla", "oxk", "sbw")) if (list.opt(part) !is JSONArray) list.put(part, JSONArray())
+        for (part in PARTS + listOf("pb", "pbr", "pbx", "dlg", "dlr", "dla", "oxk", "sbw", "dli", "pbi")) if (list.opt(part) !is JSONArray) list.put(part, JSONArray())
         if (list.opt("fps") !is JSONObject) list.put("fps", JSONObject())
-        return list
+        // what waits for me: cleaned and capped, also what was stored before these rules (InboxRules, M2)
+        return InboxRules.tidy(list)
     }
 
     /** Fills in what is missing on every write (AddressBooks.normalize): the first address book, memberships of new connections. */
@@ -56,20 +58,12 @@ object Lists {
 
     private fun s(v: Any?): String = if (v == null || v == JSONObject.NULL) "" else v.toString()
 
-    /** The data request part of a `shared` event, cleaned (§7.14; as the web's list.js dataRequest). */
-    fun dataRequest(v: Any?): JSONObject? {
-        val dr = v as? JSONObject ?: return null
-        val id = s(dr.opt("id"))
-        if (!Regex("[A-Za-z0-9_-]{12,32}").matches(id)) return null
-        val out = JSONObject().put("id", id)
-        if (dr.has("ref") && !dr.isNull("ref")) out.put("ref", s(dr.opt("ref")).take(64))
-        val f = JSONArray()
-        for (x in Json.objects(dr.optJSONArray("f")).take(20)) {
-            f.put(JSONObject().put("t", s(x.opt("t")).take(16)).put("e", if (x.isNull("e")) JSONObject.NULL else s(x.opt("e")).take(64))
-                .put("l", x.optInt("l", 0)).put("s", s(x.opt("s")).take(16)))
-        }
-        return out.put("f", f)
-    }
+    /** The data request part of a `shared` event, cleaned (§7.14; InboxRules.dataRequest). */
+    fun dataRequest(v: Any?): JSONObject? = InboxRules.dataRequest(v)
+
+    /** A key fingerprint (base64url) as people compare it: hex in groups of four. */
+    fun fingerprintText(fp: String): String =
+        B64.fromUrl(fp).joinToString("") { "%02X".format(it) }.chunked(4).joinToString(" ")
 
     fun find(list: JSONObject, part: String, field: String, value: Any?): JSONObject? =
         arr(list, part).firstOrNull { s(it.opt(field)) == s(value) }
@@ -317,179 +311,115 @@ object Lists {
         return sent
     }
 
-    private fun strList(v: Any?): JSONArray = if (v is JSONArray) v else JSONArray()
-
-    private fun orNull(v: Any?): Any = if (v == null) JSONObject.NULL else v
-
     /**
-     * Merges one event into the list (each one idempotent). sender: the verified sender's id; an event only speaks
-     * for its sender. Returns false for events it does not know, which stay in the inbox.
+     * Merges one event into the list (InboxRules: cleaned first, only what I asked for). sender: the verified
+     * sender's id. requests: the ids of data requests that are mine. Always true: the entry leaves the inbox, merged
+     * or dropped.
      */
-    fun apply(list: JSONObject, e: JSONObject, sender: String): Boolean {
-        fun f(k: String) = s(e.opt(k))
-        fun push(part: String, o: JSONObject) = list.getJSONArray(part).put(o)
-        when (e.optString("type")) {
-            "accepted" -> {
-                // only through one of my open links that needs no approval, and only for that link's group: else
-                // anyone could add themselves as a recipient of any group (they would get its key at the next rotation)
-                if (f("r") != sender) return true
-                val inv = if (f("inv").isNotEmpty()) find(list, "inv", "id", e.opt("inv")) else null
-                if (inv == null || inv.optBoolean("a")) return true
-                if (find(list, "out", "m", e.opt("m")) == null) {
-                    push("out", JSONObject().put("m", f("m")).put("r", sender).put("g", s(inv.opt("g")))
-                        .put("t", "person").put("n", orNull(e.opt("n"))).put("c", f("c")))
-                }
-                if (inv.optString("kind") == "single") remove(list, "inv", "id", e.opt("inv"))
-            }
-            "request" -> {
-                if (f("r") != sender) return true
-                remove(list, "req", "r", sender)
-                val inv = if (f("inv").isNotEmpty()) find(list, "inv", "id", e.opt("inv")) else null
-                // the group is the link's; a request without a link of mine gets the default group when approved
-                val entry = JSONObject().put("r", sender).put("g", if (inv != null) s(inv.opt("g")) else "").put("n", orNull(e.opt("n"))).put("c", f("c"))
-                if (f("inv").isNotEmpty()) entry.put("inv", f("inv"))
-                e.opt("sb")?.takeIf { it != JSONObject.NULL }?.let { entry.put("sb", it) }
-                push("req", entry)
-            }
-            "shared" -> {
-                if (f("o") != sender) return true
-                val sent = find(list, "sent", "o", sender)
-                val known = find(list, "in", "m", e.opt("m"))
-                if (known == null) {
-                    val entry = JSONObject().put("m", f("m")).put("o", sender).put("c", f("c"))
-                    sent?.optJSONArray("b")?.let { entry.put("b", Json.copy(it)) }
-                    dataRequest(e.opt("dr"))?.let { entry.put("dr", it) } // the answer to a data request of mine (§7.14)
-                    push("in", entry)
-                } else if (known.optString("o") == sender) {
-                    dataRequest(e.opt("dr"))?.let { known.put("dr", it) } // answered again: the new field mapping
-                }
-                // a share-back I offered with my request: the approver may now add itself as its recipient (out_added)
-                if (sent != null && s(sent.opt("sg")).isNotEmpty() && find(list, "sbw", "o", sender) == null) {
-                    push("sbw", JSONObject().put("o", sender).put("g", s(sent.opt("sg"))).put("c", f("c")))
-                }
-                remove(list, "sent", "o", sender)
-            }
-            "out_added" -> {
-                // only the share-back I offered to this person, for the group I offered
-                if (f("r") != sender) return true
-                val offered = find(list, "sbw", "o", sender) ?: return true
-                remove(list, "sbw", "o", sender)
-                if (find(list, "out", "m", e.opt("m")) == null) {
-                    push("out", JSONObject().put("m", f("m")).put("r", sender).put("g", s(offered.opt("g"))).put("t", "person").put("n", orNull(e.opt("n"))).put("c", f("c")))
-                }
-            }
-            "left" -> {
-                val entry = find(list, "out", "m", e.opt("m"))
-                if (entry != null && entry.optString("r") == sender) {
-                    Alias.retire(list, entry) // its individual mail addresses stay known as retired (list.ald)
-                    remove(list, "out", "m", e.opt("m"))
-                }
-            }
-            "removed" -> {
-                // a customer ended the connection to me, a company (§7.14): the company portal confirms the notice
-                val entry = find(list, "in", "m", e.opt("m"))
-                if (entry != null && entry.optString("o") == sender) {
-                    remove(list, "in", "m", e.opt("m"))
-                    if (list.opt("nts") !is JSONArray) list.put("nts", JSONArray())
-                    val ref = entry.optJSONObject("dr")?.opt("ref") ?: JSONObject.NULL
-                    push("nts", JSONObject().put("m", s(entry.opt("m"))).put("o", sender).put("ref", ref).put("c", java.time.Instant.now().toString()))
-                }
-            }
-            "request_closed" -> if (f("o") == sender) remove(list, "sent", "o", sender)
-            "request_withdrawn" -> if (f("r") == sender) remove(list, "req", "r", sender)
-            "pb_request" -> {
-                if (f("r") != sender) return true
-                retain(list, "pbr") { !(s(it.opt("pb")) == f("pb") && s(it.opt("r")) == sender) }
-                push("pbr", JSONObject().put("pb", f("pb")).put("r", sender).put("nm", f("nm")).put("mail", f("mail")).put("fp", f("fp"))
-                    .put("l", f("l")).put("n", f("n")).put("c", f("c")))
-            }
-            "pb_cancelled" -> if (f("r") == sender) retain(list, "pbr") { !(s(it.opt("pb")) == f("pb") && s(it.opt("r")) == sender) }
-            "pb_joined" -> {
-                val entry = find(list, "pb", "id", e.opt("pb"))
-                if (entry != null && entry.optString("st") == "pending" && entry.optString("by") == sender) {
-                    entry.put("st", "active").put("s", f("s")).put("p", f("p")).put("sg", 1)
-                }
-            }
-            "pb_rejected", "pb_removed" -> {
-                val entry = find(list, "pb", "id", e.opt("pb")) ?: return true
-                if (entry.optString("st") == "pending") {
-                    if (entry.optString("by") == sender) remove(list, "pb", "id", e.opt("pb"))
-                } else if (e.optString("type") == "pb_removed") entry.put("chk", 1)
-            }
-            "dlg_request" -> {
-                if (f("r") != sender) return true
-                remove(list, "dlr", "r", sender)
-                push("dlr", JSONObject().put("r", sender).put("nm", f("nm")).put("mail", f("mail")).put("fp", f("fp"))
-                    .put("p", strList(e.opt("p"))).put("exp", exp(e)).put("c", f("c")))
-            }
-            "dlg_cancelled" -> if (f("r") == sender) remove(list, "dlr", "r", sender)
-            "dlg_granted" -> {
-                val entry = find(list, "dla", "u", sender)
-                if (entry != null && f("u") == sender) entry.put("st", "active").put("id", f("id")).put("nm", f("nm")).put("p", strList(e.opt("p"))).put("exp", exp(e))
-            }
-            "dlg_rejected" -> if (f("u") == sender) remove(list, "dla", "u", sender)
-            "dlg_changed" -> {
-                val entry = find(list, "dla", "id", e.opt("id"))
-                if (entry != null && entry.optString("u") == sender) entry.put("p", strList(e.opt("p"))).put("exp", exp(e))
-            }
-            "dlg_removed" -> {
-                val entry = find(list, "dla", "id", e.opt("id"))
-                if (entry != null && entry.optString("u") == sender) remove(list, "dla", "id", e.opt("id"))
-            }
-            "dlg_left" -> {
-                val entry = find(list, "dlg", "id", e.opt("id"))
-                if (entry != null && entry.optString("u") == sender) remove(list, "dlg", "id", e.opt("id"))
-            }
-            "pb_left", "pb_label" -> {
-                val type = e.optString("type")
-                retain(list, "pbx") { !(s(it.opt("pb")) == f("pb") && s(it.opt("r")) == sender && it.optString("t") == type) }
-                push("pbx", JSONObject().put("pb", f("pb")).put("r", sender).put("t", type).put("s", f("s")).put("l", f("l")))
-            }
-            else -> return false
-        }
+    fun apply(list: JSONObject, e: JSONObject, sender: String, requests: Set<String> = emptySet(), now: Long = System.currentTimeMillis(), me: String? = null): Boolean {
+        val event = InboxRules.clean(e, now)
+        if (event != null) InboxRules.apply(list, event, sender, InboxRules.Context(now, me, Pins.teamAccount.ifEmpty { null }, requests))
         return true
     }
 
-    /** e.exp || null, as the web keeps it. */
-    private fun exp(e: JSONObject): Any {
-        val v = e.opt("exp")
-        return if (v == null || v == JSONObject.NULL || v == "" || v == 0 || v == false) JSONObject.NULL else v
+    /** The senders' bundles; a sender whose lookup fails does not stop the others (later: their entries stay). */
+    private fun senderBundles(c: Ctx, list: JSONObject, ids: List<String>): Pair<Map<String, Bundle>, Set<String>> {
+        val wanted = ids.distinct()
+        try {
+            return bundles(c, list, wanted) to emptySet()
+        } catch (e: Exception) {
+            Log.w(TAG, "The senders are looked up one by one: " + e.javaClass.simpleName)
+        }
+        val found = HashMap<String, Bundle>()
+        val later = HashSet<String>()
+        for (id in wanted) {
+            try {
+                found.putAll(bundles(c, list, listOf(id)))
+            } catch (e: Exception) {
+                // refused for this sender (4xx): its entries are dropped; anything else: they wait for the next time
+                val status = (e as? ApiException)?.status ?: 0
+                if (!(status in 400..499 && status != 429)) later.add(id)
+            }
+        }
+        return found to later
     }
 
-    /** Opens the inbox entries and merges them; returns the ids to delete with the next write. */
+    // data requests that are mine (or not), per account: the public route names the company a request belongs to
+    private val ownRequests = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /** Of these data request ids, those of my account, and those that could not be asked now (later). */
+    private fun myDataRequests(c: Ctx, ids: Collection<String>): Pair<Set<String>, Set<String>> {
+        val mine = HashSet<String>()
+        val later = HashSet<String>()
+        for (id in ids.toSet()) {
+            val known = ownRequests[c.userId + ":" + id]
+            if (known != null) {
+                if (known) mine.add(id)
+                continue
+            }
+            val fetch = c.fetch
+            if (fetch == null) {
+                later.add(id) // no way to ask from here: left for a client that can
+                continue
+            }
+            try {
+                val r = Json.parse(fetch("/api/business/request?id=" + java.net.URLEncoder.encode(id, "UTF-8")))
+                val own = s(r.optJSONObject("request")?.opt("u")) == c.userId
+                ownRequests[c.userId + ":" + id] = own
+                if (own) mine.add(id)
+            } catch (e: Exception) {
+                val status = (e as? ApiException)?.status ?: 0
+                if (status in 400..499 && status != 429) ownRequests[c.userId + ":" + id] = false else later.add(id)
+            }
+        }
+        return mine to later
+    }
+
+    /**
+     * Opens the inbox entries and merges them (review3/inbox-rules.md §1); returns the ids to delete with the next
+     * write. Everything about one entry happens inside one guard, Errors included: a bad entry is dropped (put on the
+     * list of applied ones) and never stops the others.
+     */
     private fun merge(c: Ctx, list: JSONObject, inbox: JSONArray?): List<Any> {
         class Entry(val id: Any, val opened: OpenedBox, val event: JSONObject)
+        val now = System.currentTimeMillis()
+        val context = "inbox:${c.userId}"
         val opened = ArrayList<Entry>()
         val applied = ArrayList<Any>()
         for (entry in Json.objects(inbox)) {
+            val id = entry.opt("id")?.takeIf { it != JSONObject.NULL }
             try {
-                val o = openBox(c, list, "inbox:${c.userId}", B64.dec(entry.getString("data")))
-                opened.add(Entry(entry.get("id"), o, parse(o.opened.plaintext())))
-            } catch (e: Exception) {
-                Log.w(TAG, "An inbox entry is not readable, dropped", e)
-                applied.add(entry.get("id"))
+                val o = openBox(c, list, context, B64.dec(entry.getString("data")))
+                val event = InboxRules.read(o.opened.plaintext(), now) ?: throw IllegalStateException("not an event")
+                opened.add(Entry(id ?: throw IllegalStateException("no id"), o, event))
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError && e !is StackOverflowError && e !is OutOfMemoryError) throw e
+                Log.w(TAG, "An inbox entry is not readable, dropped: " + e.javaClass.simpleName)
+                if (id != null) applied.add(id)
             }
         }
-        val senders = bundles(c, list, opened.map { s(it.event.opt("f")) })
+        if (opened.isEmpty()) return applied
+        val (senders, lookupLater) = senderBundles(c, list, opened.map { it.event.getString("f") })
+        val answers = opened.filter { it.event.optString("type") == "shared" }.mapNotNull { it.event.optJSONObject("dr")?.optString("id") }
+        val (mine, requestLater) = if (answers.isEmpty()) emptySet<String>() to emptySet<String>() else myDataRequests(c, answers)
+        val ctx = InboxRules.Context(now, c.userId, Pins.teamAccount.ifEmpty { null }, mine)
         for (x in opened) {
-            val from = s(x.event.opt("f"))
-            val sender = senders[from]
-            if (sender?.changed == true) continue // a changed key: kept until the user confirms it
             try {
+                val from = x.event.getString("f")
+                if (from in lookupLater) continue
+                val sender = senders[from]
+                if (sender?.changed == true) continue // a changed key: kept until the user confirms it
                 if (sender == null) throw IllegalStateException("unknown sender")
-                x.opened.opened.verifiedBy(sender.bundle, "inbox:${c.userId}", x.opened.fp)
-            } catch (e: Exception) {
-                Log.w(TAG, "An inbox entry is not from its sender, dropped", e)
+                x.opened.opened.verifiedBy(sender.bundle, context, x.opened.fp)
+                if (!fresh(list, x.event, now)) throw IllegalStateException("merged before or too old")
+                // whose data request it answers is not known yet
+                if (x.event.optJSONObject("dr")?.optString("id")?.let { it in requestLater } == true) continue
+                InboxRules.apply(list, x.event, from, ctx)
+                remember(list, x.event, now)
                 applied.add(x.id)
-                continue
-            }
-            if (!fresh(list, x.event)) {
-                Log.w(TAG, "An inbox entry was merged before or is too old, dropped")
-                applied.add(x.id)
-                continue
-            }
-            if (apply(list, x.event, from)) {
-                remember(list, x.event)
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError && e !is StackOverflowError && e !is OutOfMemoryError) throw e
+                Log.w(TAG, "An inbox entry is dropped: " + e.javaClass.simpleName)
                 applied.add(x.id)
             }
         }
@@ -605,8 +535,11 @@ object Lists {
             // only this account's: a delegate posts for the account it acts for, and for itself
             val pending = synchronized(sentEvents) { sentEvents.filter { it.owner == c.userId } }
             keepSent(list, pending)
-            dropSeeds(list) // no identity seeds in the list (oxk instead, proxy review P1)
             dropConverted(c, list) // own contacts that carry their address books (b) themselves
+            // the list always fits the server's limit: what others queued and I did not decide on goes first (M2)
+            InboxRules.tidy(list)
+            if (!InboxRules.fit(list)) throw refuse(409, "list_full")
+            dropSeeds(list) // no identity seeds in the list (oxk instead, proxy review P1)
             val w = c.v2("list/put", JSONObject().put("data", sealList(c, list)).put("version", r.optLong("version", 0)).put("applied", Json.array(applied)))
             val rc = w.optInt("rc", -1)
             if (rc == 0) {
@@ -632,7 +565,7 @@ object Lists {
             val list = openList(c, r)
             merge(c, list, inbox)
             normalizeBooks(list)
-            return list
+            return InboxRules.tidy(list)
         }
         return update(c, null)
     }
@@ -653,7 +586,12 @@ object Lists {
             ids("dlr", "r") + ids("dla", "u") + ids("pb", "by"))
         if (gone.isEmpty()) return gone
         for (e in arr(list, "out")) if (s(e.opt("r")) in gone) runCatching { c.v2("mailboxes/revoke", JSONObject().put("id", e.opt("m"))) }
+        // a delegate the server calls gone held the account key: the grant is removed on the server and the key must
+        // change (rk), as when I remove one myself; a server that lies cannot make the list just forget it (M18)
+        val grants = arr(list, "dlg").filter { s(it.opt("u")) in gone }
+        for (d in grants) runCatching { c.v2("access/remove", JSONObject().put("id", d.opt("id"))) }
         update(c) { l ->
+            if (arr(l, "dlg").any { s(it.opt("u")) in gone }) l.put("rk", 1)
             fun keep(part: String, field: String) = retain(l, part) { s(it.opt(field)) !in gone }
             for (e in arr(l, "out")) if (s(e.opt("r")) in gone) Alias.retire(l, e)
             keep("out", "r"); keep("in", "o"); keep("req", "r"); keep("sent", "o")

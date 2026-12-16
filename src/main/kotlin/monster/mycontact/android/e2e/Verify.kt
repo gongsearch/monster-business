@@ -221,7 +221,10 @@ object Verify {
     class Mark(val type: String, val method: String, val level: Int, val at: String, val domain: String? = null)
 
     @Volatile private var key: Identity.PublicBundle? = null
-    private val checked = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** Checked signatures by SHA-256 of statement and signature: bounded, the least recently used go (M9). */
+    private val checked = object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > 2000
+    }
 
     /**
      * The server's attestation key from GET /api/verify/key ({bundle, fp}); cached. Its fingerprint must be one of the
@@ -230,7 +233,7 @@ object Verify {
      */
     fun attestationKey(fetch: (String) -> ByteArray): Identity.PublicBundle {
         key?.let { return it }
-        val r = JSONObject(String(fetch("/api/verify/key"), Charsets.UTF_8))
+        val r = Json.parse(fetch("/api/verify/key"))
         val bundle = Identity.PublicBundle(Base64.getDecoder().decode(r.getString("bundle")))
         val fp = Base64.getEncoder().encodeToString(bundle.fingerprint())
         if (fp != r.getString("fp") || fp !in Pins.attestationFps) throw SecurityException("attestation key")
@@ -248,8 +251,9 @@ object Verify {
         val out = mutableListOf<Mark>()
         for (v in Json.objects(vf)) {
             val st = fits(type, value, v, owner) ?: continue
-            val id = v.optString("st") + "\n" + v.optString("sg")
-            val ok = checked[id] ?: run {
+            if (v.optString("st").length > 1000 || v.optString("sg").length > 6000) continue // longer than any real one
+            val id = B64.enc(java.security.MessageDigest.getInstance("SHA-256").digest((v.optString("st") + "\n" + v.optString("sg")).toByteArray(Charsets.UTF_8)))
+            val ok = synchronized(checked) { checked[id] } ?: run {
                 val bundle = try {
                     attestationKey(fetch)
                 } catch (_: Exception) {
@@ -260,7 +264,7 @@ object Verify {
                 } catch (_: Exception) {
                     false
                 }
-                checked[id] = r
+                synchronized(checked) { checked[id] = r }
                 r
             }
             if (ok) out.add(Mark(st.optString("t"), st.optString("m"), st.optInt("l"), st.optString("at"), if (st.optString("t") == "maildomain") keyOf("maildomain", value) else null))

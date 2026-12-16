@@ -26,12 +26,30 @@ import java.util.Locale
 internal class Attestations(private val fetch: (String) -> ByteArray, private val accepted: List<String>,
                             private val clock: () -> Instant = Instant::now) {
     @Volatile private var key: Identity.PublicBundle? = null
-    private val checked = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /**
+     * Checked signatures, by SHA-256 of statement and signature: at most [CACHE] entries, the least recently used go
+     * (security review 2026-12-15, M9: a customer must not grow a long-running bridge's memory with made-up statements).
+     */
+    private val checked = object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > CACHE
+    }
+
+    private fun signed(bundle: Identity.PublicBundle, text: String, sg: String): Boolean {
+        val id = B64.enc(java.security.MessageDigest.getInstance("SHA-256").digest("$text\n$sg".toByteArray(Charsets.UTF_8)))
+        synchronized(checked) { checked[id] }?.let { return it }
+        val ok = try {
+            bundle.verify(CONTEXT, ByteArray(32), text.toByteArray(Charsets.UTF_8), B64.dec(sg))
+        } catch (_: Exception) {
+            false
+        }
+        synchronized(checked) { checked[id] = ok }
+        return ok
+    }
 
     /** The attestation key of GET /api/verify/key, accepted only if its fingerprint is pinned; cached. */
     fun key(): Identity.PublicBundle {
         key?.let { return it }
-        val r = JSONObject(String(fetch("/api/verify/key"), Charsets.UTF_8))
+        val r = Json.parse(fetch("/api/verify/key"))
         val bundle = Identity.PublicBundle(B64.dec(r.getString("bundle")))
         if (B64.enc(bundle.fingerprint()) !in accepted) throw SecurityException("the attestation key is not one of the pinned keys")
         key = bundle
@@ -48,8 +66,9 @@ internal class Attestations(private val fetch: (String) -> ByteArray, private va
             val text = Json.str(a, "st") ?: continue
             val sg = Json.str(a, "sg") ?: continue
             val salt = Json.str(a, "s") ?: continue
+            if (text.length > MAX_ST || sg.length > MAX_SG) continue // longer than any real statement or signature
             val st = try {
-                JSONObject(text)
+                Json.parse(text)
             } catch (_: Exception) {
                 continue
             }
@@ -67,14 +86,7 @@ internal class Attestations(private val fetch: (String) -> ByteArray, private va
             } catch (_: Exception) {
                 return best // the key could not be had or is not pinned: nothing is marked, and nothing remembered
             }
-            val ok = checked.getOrPut("$text\n$sg") {
-                try {
-                    bundle.verify(CONTEXT, ByteArray(32), text.toByteArray(Charsets.UTF_8), B64.dec(sg))
-                } catch (_: Exception) {
-                    false
-                }
-            }
-            if (ok) best = maxOf(best, level)
+            if (signed(bundle, text, sg)) best = maxOf(best, level)
         }
         return best
     }
@@ -94,6 +106,9 @@ internal class Attestations(private val fetch: (String) -> ByteArray, private va
     companion object {
         private const val CONTEXT = "monster-attestation"
         private const val MAX_VF = 5
+        private const val MAX_ST = 1000
+        private const val MAX_SG = 6000
+        private const val CACHE = 2000
         const val MAILDOMAIN = "maildomain"
         private val MAILDOMAIN_VALID: Duration = Duration.ofDays(366)
 

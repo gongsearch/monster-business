@@ -374,11 +374,15 @@ class Stand:
         raise AssertionError("not a route of a company client: " + path)
 
     def get(self, path: str) -> bytes:
+        if path.startswith("/api/business/request?id="):  # whose data request it is (§5.3); None: 404
+            found = self.s.get("requests", {}).get(path.split("=", 1)[1])
+            return None if found is None else json.dumps(found).encode()
         assert path == "/api/verify/key"
         return json.dumps(self.s["verifyKey"]).encode()
 
 
 EVENT_MAX_AGE = 180 * 86400000
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 class Client:
@@ -421,47 +425,59 @@ class Client:
         return out
 
     def _merge(self, lst, inbox, now):
+        """§5.3, as far as a pull needs it: every entry is deleted, merged or not (a changed key aside)."""
         applied, opened = [], []
         for e in inbox:
             try:
                 text, sender, sig = box_open(self.me, "inbox:" + self.user, unb64(e["data"]))
-                opened.append((e["id"], json.loads(text), sender, sig, text))
+                if len(text) > 8192:
+                    raise ValueError("too long")
+                ev = json.loads(text)
+                if not isinstance(ev, dict) or not UUID.fullmatch(str(ev.get("f"))):
+                    raise ValueError("not an event")
+                opened.append((e["id"], ev, sender, sig, text))
             except Exception:
                 applied.append(e["id"])  # unreadable: dropped
-        senders = self.bundles(lst, [o[1].get("f", "") for o in opened])
+        senders = self.bundles(lst, [o[1]["f"] for o in opened])
         for eid, ev, sender, sig, text in opened:
-            b = senders.get(ev.get("f"))
+            applied.append(eid)
+            b = senders.get(ev["f"])
             if b is None or sender != hashlib.sha256(b).digest() or not verify(b, "inbox:" + self.user, self.me.fingerprint, text, sig):
-                applied.append(eid)  # not from its sender: dropped
-                continue
+                continue  # not from its sender: dropped
             i, t = ev.get("i"), ev.get("t")
             if not i or not isinstance(t, (int, float)) or i in lst.get("ev", {}) or t < now - EVENT_MAX_AGE or t <= lst.get("evf", 0):
-                applied.append(eid)  # replayed or too old
-                continue
-            if self._apply(lst, ev, ev["f"], now):
-                lst.setdefault("ev", {})[i] = min(int(t), now)
-                applied.append(eid)
+                continue  # replayed or too old
+            self._apply(lst, ev, ev["f"], now)
+            lst.setdefault("ev", {})[i] = min(int(t), now)
         return applied
+
+    def _mine(self, dr):
+        """True for the answer to a data request of this account: the public route names the company (§5.3)."""
+        if not isinstance(dr, dict) or not isinstance(dr.get("id"), str):
+            return False
+        found = self.t.get("/api/business/request?id=" + dr["id"])
+        return found is not None and (json.loads(found).get("request") or {}).get("u") == self.user
 
     def _apply(self, lst, ev, sender, now):
         if ev.get("type") == "shared":
             if ev.get("o") != sender:
-                return True
+                return
+            mine = self._mine(ev.get("dr"))
+            # only what was asked for: a customer who shares already, or the answer to a data request of this account
+            if not mine and not any(x.get("o") == sender for x in lst["in"]):
+                return
             if not any(x.get("m") == ev.get("m") for x in lst["in"]):
                 entry = {"m": ev["m"], "o": sender, "c": ev.get("c", "")}
-                if isinstance(ev.get("dr"), dict):
+                if mine:
                     entry["dr"] = ev["dr"]
                 entry["b"] = [b["id"] for b in lst.get("ab", []) if b.get("auto")]
                 lst["in"].append(entry)
-            return True
-        if ev.get("type") == "removed":
+        elif ev.get("type") == "removed":
             entry = next((x for x in lst["in"] if x.get("m") == ev.get("m")), None)
             if entry and entry.get("o") == sender:
                 lst["in"].remove(entry)
                 lst.setdefault("nts", []).append({"m": entry["m"], "o": sender, "ref": (entry.get("dr") or {}).get("ref"),
                                                   "c": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-            return True
-        return False  # not a company's event: it stays in the inbox for the web portal
 
     def update(self, change=None):
         for _ in range(10):
@@ -571,14 +587,16 @@ KINDS = ("m", "p", "a", "e", "sm", "im", "ba", "pa", "pk", "lg", "bk", "tx", "rl
 PARTS = ("g", "f", "m", "p", "s", "c", "lf", "nn", "ad", "pg", "pf", "pr", "ab")
 
 
-def value_hash(value) -> str:
-    """16 hex digits of SHA-256 over the canonical JSON of a value (an entry without id t l pf al vf g gy)."""
+def value_hash(value, key=None) -> str:
+    """16 hex digits of HMAC-SHA256 under the state key over the canonical JSON of a value (an entry without id t l pf
+    al vf g gy); without a key the plain SHA-256 of the earlier form."""
     if isinstance(value, dict):
         value = {k: x for k, x in value.items() if k not in ("id", "t", "l", "pf", "al", "vf", "g", "gy")}
-    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()[:16]
+    text = canonical(value).encode("utf-8")
+    return (hmac.new(key, text, hashlib.sha256) if key is not None else hashlib.sha256(text)).hexdigest()[:16]
 
 
-def card_state(card: dict) -> dict:
+def card_state(card: dict, key=None) -> dict:
     """What a pull keeps of a card: entry ids (rh, aw: their own name), name-part letters, the addresses of al: 1 mail
     entries, value hashes, the dates with a year."""
     st, hashes = {}, {}
@@ -587,12 +605,12 @@ def card_state(card: dict) -> dict:
             x = card.get(kind)
             if isinstance(x, dict) and x:
                 st[kind] = [kind]
-                hashes[kind] = {kind: value_hash(x)}
+                hashes[kind] = {kind: value_hash(x, key)}
             continue
         h = {}
         for x in card.get(kind) or []:
             if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"] and x["id"] not in h:
-                h[x["id"]] = value_hash(x)
+                h[x["id"]] = value_hash(x, key)
         if h:
             st[kind] = sorted(h)
             hashes[kind] = h
@@ -600,7 +618,7 @@ def card_state(card: dict) -> dict:
     letters = [k for k in PARTS if isinstance(name.get(k), str) and name[k]]
     if letters:
         st["n"] = letters
-        hashes["n"] = {k: value_hash(name[k]) for k in letters}
+        hashes["n"] = {k: value_hash(name[k], key) for k in letters}
     own = {}
     for x in card.get("m") or []:
         if isinstance(x, dict) and type(x.get("al")) is int and x["al"] == 1 and isinstance(x.get("id"), str) and x["id"] \
@@ -609,7 +627,7 @@ def card_state(card: dict) -> dict:
     if own:
         st["al"] = own
     if hashes:
-        st["v"] = hashes
+        st["vk" if key is not None else "v"] = hashes
     years = sorted({x["id"] for x in card.get("e") or [] if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]
                     and isinstance(x.get("d"), str) and len(x["d"]) > 4 and x["d"][:4].isascii() and x["d"][:4].isdigit() and x["d"][4] == "-"})
     if years:
@@ -617,8 +635,9 @@ def card_state(card: dict) -> dict:
     return st
 
 
-def withdrawn_values(previous, result: dict):
-    """The withdrawn list and the next state, from PROTOCOL.md §8.1."""
+def withdrawn_values(previous, result: dict, key=None):
+    """The withdrawn list and the next state, from PROTOCOL.md §8.1. key: the state key (hashes kept as vk); a
+    previous state that has only plain hashes (v) is compared by those once more."""
     gone = {r["userId"] for r in result["removed"]}
     first = {}
     for c in result["customers"]:
@@ -632,14 +651,16 @@ def withdrawn_values(previous, result: dict):
             if old is not None:
                 nxt[user] = old
             continue
-        nxt[user] = now = card_state(card)
+        nxt[user] = now = card_state(card, key)
         if previous is None or old is None:
             continue
         at = result["at"]
+        part = "vk" if key is not None and "vk" in old else "v"
+        compared = now if part in now or key is None else card_state(card)  # the earlier form: its plain hashes
 
-        def differs(kind, i):
-            was = old.get("v", {}).get(kind, {}).get(i)
-            return was is not None and now.get("v", {}).get(kind, {}).get(i) != was
+        def differs(kind, i, old=old, part=part, compared=compared):
+            was = old.get(part, {}).get(kind, {}).get(i)
+            return was is not None and compared.get(part, {}).get(kind, {}).get(i) != was
 
         for kind in KINDS:
             for i in sorted(old.get(kind, [])):
@@ -665,6 +686,13 @@ def withdrawn_values(previous, result: dict):
 def check_withdrawn(v: dict):
     for case in v["withdrawn"]["cases"]:
         got, nxt = withdrawn_values(case["previous"], case["current"])
+        assert got == case["expect"], (case["name"], got)
+        assert canonical(nxt) == canonical(case["next"]), (case["name"], nxt)
+    keyed = v["withdrawnKeyed"]
+    key = hmac.new(bytes.fromhex(keyed["accountKeyHex"]), b"monster-account:withdrawn-state", hashlib.sha256).digest()
+    assert key.hex() == keyed["stateKeyHex"]
+    for case in keyed["cases"]:
+        got, nxt = withdrawn_values(case["previous"], case["current"], key)
         assert got == case["expect"], (case["name"], got)
         assert canonical(nxt) == canonical(case["next"]), (case["name"], nxt)
 

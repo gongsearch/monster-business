@@ -31,7 +31,7 @@ from monster_business import MonsterBusiness, FileMarks
 with MonsterBusiness.login(os.environ["MONSTER_API_KEY"], marks=FileMarks("/var/lib/my-app/monster")) as monster:
     pull = monster.pull()
     for c in pull.customers:
-        print(c.user_id, c.ref)              # stable id, and your reference from the data request
+        print(c.user_id, c.ref)              # stable id, and the reference the customer's answer names (their claim: match it)
         for f in c.fields:
             entry = c.entry(f)               # the answering entry of c.contact, or None
             print(f.type, f.status, f.verified)  # verified: 0 none, 1 mail confirmed, 2 eID or VAT register
@@ -84,6 +84,10 @@ from monster_business import verify_webhook
 if verify_webhook(secret, request_body_bytes, request.headers.get("X-Monster-Signature")):
     ...  # pull now; the call itself carries no data
 ```
+
+The secret must not be empty (`ValueError`: anyone could sign with it). A signed call can be replayed while it is
+recent (10 minutes), which only triggers one more pull; `WebhookSeen().verify(...)` takes each call once, as long as
+the process runs.
 
 ## Tests
 

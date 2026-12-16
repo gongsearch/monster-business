@@ -8,6 +8,7 @@ import urllib.parse
 import urllib.request
 
 from . import VERSION
+from .crypto import from_json
 
 
 class ApiError(Exception):
@@ -39,7 +40,7 @@ class Transport:
     def post(self, path: str, body: dict) -> dict:
         data = json.dumps(body, separators=(",", ":")).encode("utf-8")
         text = self._send(path, data, {"Content-Type": "application/json"})
-        return json.loads(text) if text.strip() else {}
+        return from_json(text) if text.strip() else {}
 
     def get(self, path: str) -> bytes:
         return self._send(path, None, {})
@@ -63,7 +64,7 @@ class Transport:
                     continue
                 raw = e.read()
                 try:
-                    body = json.loads(raw)
+                    body = from_json(raw)
                 except ValueError:
                     body = None
                 error = body.get("error") if isinstance(body, dict) else None

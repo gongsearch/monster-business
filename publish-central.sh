@@ -22,12 +22,14 @@ if [ -z "${MONSTER_CENTRAL_TOKEN:-}" ]; then
   [ -n "$U" ] && [ -n "$P" ] || { echo "$FILE needs username= and password=" >&2; exit 2; }
   MONSTER_CENTRAL_TOKEN=$(printf '%s:%s' "$U" "$P" | base64 -w0)
 fi
+TOKEN=$MONSTER_CENTRAL_TOKEN
+unset MONSTER_CENTRAL_TOKEN # not inherited by Gradle and what it runs (security review 2026-12-15, M10)
 VERSION=$(sed -n "s/^version = '\(.*\)'/\1/p" build.gradle)
 rm -rf build/staging build/central-bundle.zip
 ./gradlew -q clean build publishMavenPublicationToStagingRepository -Psign
 (cd build/staging && find . -name 'maven-metadata*' -delete && zip -qr ../central-bundle.zip .)
 # the token goes to curl as a config on stdin (printf is built into the shell), never on a command line others can see in ps
-printf 'header = "Authorization: Bearer %s"\n' "$MONSTER_CENTRAL_TOKEN" | curl -fsS -K - -X POST -F "bundle=@build/central-bundle.zip" \
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS -K - -X POST -F "bundle=@build/central-bundle.zip" \
   "https://central.sonatype.com/api/v1/publisher/upload?publishingType=USER_MANAGED&name=monster-business-$VERSION"
 echo
 echo "uploaded monster-business $VERSION: check and publish it at https://central.sonatype.com/publishing/deployments"

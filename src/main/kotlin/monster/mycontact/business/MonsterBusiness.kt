@@ -64,8 +64,9 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
         val customers = customers(list)
         val at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
         val plain = Pull(at, customers, removed).toJson()
-        val result = Pull(at, customers, removed, Withdrawals.withdrawn(previous, plain))
-        result.state = Withdrawals.next(previous, plain)
+        val key = Withdrawals.stateKey(c.keys.accountKey)
+        val result = Pull(at, customers, removed, Withdrawals.withdrawn(previous, plain, key))
+        result.state = Withdrawals.next(previous, plain, key)
         if (confirm) {
             try {
                 saveState(result)
@@ -170,8 +171,12 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
             emptyList()
         }
         try {
-            val partial = Customer(r.owner, since, request, ref, raw, r.contact)
-            Customer(r.owner, since, request, ref, raw.map { f -> Field(f.type, f.entry, f.level, f.status, verified(f, partial.entry(f), r.owner)) }, r.contact)
+            Json.guarded {
+                // a card that cannot be walked (the withdrawal step, toJson) is unavailable, on its own (M7)
+                r.contact?.let { Withdrawals.fingerprint(it) }
+                val partial = Customer(r.owner, since, request, ref, raw, r.contact)
+                Customer(r.owner, since, request, ref, raw.map { f -> Field(f.type, f.entry, f.level, f.status, verified(f, partial.entry(f), r.owner)) }, r.contact)
+            }
         } catch (e: Exception) {
             monster.mycontact.android.e2e.Log.w(TAG, "A customer's card is not readable", e)
             Customer(r.owner, since, request, ref, raw, null)
@@ -179,7 +184,7 @@ class MonsterBusiness internal constructor(private val t: Transport, private val
     }
 
     companion object {
-        const val VERSION = "1.7.0"
+        const val VERSION = "1.8.0"
         const val SERVER = "https://mycontact.monster"
         private const val TAG = "monster-business"
         private val KEY = Regex("^mcm_([A-Za-z0-9_-]{8,24})\\.([A-Za-z0-9_-]{43})$")

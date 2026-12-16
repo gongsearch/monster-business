@@ -26,6 +26,15 @@ import java.math.BigInteger
  * user IDs, expiry, hash, subkeys and the revocation shown. Signatures that do not verify are ignored; those with an
  * algorithm or hash this client cannot check are ignored and make the key "unchecked". Bouncy Castle's lightweight
  * API (plain JVM and Android alike).
+ *
+ * Beyond the signature itself (security review M17), a certification, direct-key signature or binding counts only if
+ * - it has a creation time, not before its key's creation and not in the future (TIME_SLACK each way),
+ * - it has not expired (signature expiration, subpacket 3),
+ * - it has no critical subpacket this client does not know (ignored, and the key is "unchecked");
+ * and a subkey whose binding says it may sign data (key flag 0x02) is listed only with a valid back-signature
+ * (primary key binding 0x19, embedded in the binding, made by the subkey): without one a key could list someone
+ * else's signing subkey as its own. Revocations (0x20, 0x28, 0x30) are read carefully the other way round: every one
+ * that verifies counts, whatever its reason (subpacket 29, "no longer used" included), times or subpackets say.
  */
 object PgpSignatures {
     const val OK = "ok"
@@ -34,6 +43,12 @@ object PgpSignatures {
 
     /** The most self-signatures checked per key (a stored key is at most MAX_ARMOR long anyway). */
     const val MAX_CHECKS = 100
+
+    /** Seconds a signature's creation time may lie before its key's or after now (clocks that differ). */
+    const val TIME_SLACK = 86_400L
+
+    /** Key flag (subpacket 27): the key may sign data. */
+    private const val FLAG_SIGN = 0x02
 
     private fun digest(hashId: Int?): Digest? = when (hashId) {
         1 -> MD5Digest()
@@ -244,8 +259,9 @@ object PgpSignatures {
      * newer valid revocation. expires: of the newest valid certification (v6: the direct-key signature);
      * expiryConfirmed false when no self-signature verified. subkeys: those with a valid binding and no valid revocation.
      * revoked: a valid key revocation. unchecked: some self-signature could not be checked (it was ignored).
+     * now: seconds since 1970, for signatures that expired or are dated in the future.
      */
-    fun verify(parts: PublicKeys.Structure): Verified {
+    fun verify(parts: PublicKeys.Structure, now: Long = System.currentTimeMillis() / 1000): Verified {
         val primary = parts.primary
         val keyId = if (primary.version == 4) primary.fp.takeLast(16) else primary.fp.take(16)
         // a signature that names another key as its issuer is a third-party one: not a self-signature
@@ -253,6 +269,20 @@ object PgpSignatures {
         var unchecked = false
         var budget = MAX_CHECKS
         val pkHashed = keyHashed(primary)
+        val revocations = setOf(0x20, 0x28, 0x30)
+        // what a verified signature must also meet to count (M17); revocations always count. key: the one that made it
+        fun usable(s: PublicKeys.Sig, key: PublicKeys.KeyPacket): Boolean {
+            if (s.type in revocations) return true
+            val created = s.created ?: return false
+            if (created + TIME_SLACK < key.created || created > now + TIME_SLACK) return false
+            val expiry = s.sigExpiry
+            if (expiry != null && expiry != 0L && created + expiry <= now) return false
+            if (s.criticalUnknown) {
+                unchecked = true
+                return false
+            }
+            return true
+        }
         fun valid(list: List<PublicKeys.Sig>, types: Set<Int>, over: ByteArray): List<PublicKeys.Sig> {
             val out = ArrayList<PublicKeys.Sig>()
             for (s in list) {
@@ -267,11 +297,31 @@ object PgpSignatures {
                     continue
                 }
                 when (verifySignature(s, primary, over)) {
-                    OK -> out.add(s)
+                    OK -> if (usable(s, primary)) out.add(s)
                     UNCHECKED -> unchecked = true
                 }
             }
             return out
+        }
+        // a valid back-signature (0x19) by the subkey among the binding's embedded signatures
+        fun backSigned(binding: PublicKeys.Sig, sub: PublicKeys.KeyPacket, over: ByteArray): Boolean {
+            for (raw in binding.embedded) {
+                val s = try {
+                    PublicKeys.signaturePacket(raw)
+                } catch (_: Exception) {
+                    null
+                }
+                if (s == null || s.type != 0x19) continue
+                if (budget-- <= 0) {
+                    unchecked = true
+                    return false
+                }
+                when (verifySignature(s, sub, over)) {
+                    OK -> if (usable(s, sub)) return true
+                    UNCHECKED -> unchecked = true
+                }
+            }
+            return false
         }
         val keyLevel = valid(parts.keySigs, setOf(0x1f, 0x20), pkHashed)
         val revoked = keyLevel.any { it.type == 0x20 }
@@ -289,12 +339,17 @@ object PgpSignatures {
         }
         val bound = ArrayList<Pair<PublicKeys.KeyPacket, PublicKeys.Sig>>()
         for (sub in parts.subkeys) {
-            val ok = valid(sub.sigs, setOf(0x18, 0x28), concat(pkHashed, keyHashed(sub.key)))
-            if (ok.any { it.type == 0x18 } && ok.none { it.type == 0x28 }) bound.add(sub.key to newest(ok.filter { it.type == 0x18 })!!)
+            val over = concat(pkHashed, keyHashed(sub.key))
+            val ok = valid(sub.sigs, setOf(0x18, 0x28), over)
+            if (ok.any { it.type == 0x28 }) continue
+            // the newest binding that stands: one that lets the subkey sign needs the subkey's back-signature
+            val binding = newest(ok.filter { it.type == 0x18 && ((it.flags ?: 0) and FLAG_SIGN == 0 || backSigned(it, sub.key, over)) }) ?: continue
+            bound.add(sub.key to binding)
         }
         val uidSig = newest(certs)
-        // v6 keys keep their expiry on the direct-key signature (RFC 9580 §5.2.3.7); else the newest user ID certification
-        val source = if (primary.version == 6 && direct?.expiry != null) direct else uidSig ?: direct
+        // v6 keys keep their expiry on the direct-key signature only (RFC 9580 §5.2.3.7): without one nothing confirms
+        // it, whatever a user ID certification says (security review 2026-12-15, W16); else the newest certification
+        val source = if (primary.version == 6) direct else uidSig ?: direct
         val hashSig = newest(certs + listOfNotNull(direct)) ?: newest(bound.map { it.second })
         val expiry = source?.expiry
         return Verified(

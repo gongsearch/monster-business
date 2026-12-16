@@ -396,10 +396,24 @@ class Sig:
     left16: bytes = b""
     salt: bytes | None = None
     sig_start: int = 0
+    sig_expiry: int | None = None
+    """Signature expiration (subpacket 3, hashed): seconds after its creation; None or 0: none."""
+    flags: int | None = None
+    """Key flags (subpacket 27, hashed): the first octet; 0x02 = may sign data."""
+    critical_unknown: bool = False
+    """A subpacket marked critical that this client does not know (the signature is then not relied on)."""
+    embedded: list = field(default_factory=list, repr=False)
+    """Embedded signatures (subpacket 32, either area): a signing subkey's back-signature is one."""
 
     @property
     def hash(self) -> str | None:
         return None if self.hash_id is None else HASHES.get(self.hash_id, f"Unknown {self.hash_id}")
+
+
+_KNOWN_SUBPACKETS = frozenset((2, 3, 4, 5, 6, 7, 9, 11, 12, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 39))
+"""Signature subpackets this client knows; a critical one outside this set makes a signature unusable. Notations (20)
+are not read, so a critical one counts as unknown."""
+_MAX_EMBEDDED = 4
 
 
 def signature_packet(body: bytes) -> Sig | None:
@@ -449,11 +463,19 @@ def signature_packet(body: bytes) -> Sig | None:
                 if n < 1 or o + n > end:
                     raise PublicKeyError(INVALID, "subpacket")
                 t = at(o) & 0x7F
+                if at(o) & 0x80 and t not in _KNOWN_SUBPACKETS:
+                    sig.critical_unknown = True
                 d = body[o + 1:o + n]
                 if hashed and t == 2 and len(d) == 4:
                     sig.created = _u32(d, 0)
                 if hashed and t == 9 and len(d) == 4:
                     sig.expiry = _u32(d, 0)
+                if hashed and t == 3 and len(d) == 4:
+                    sig.sig_expiry = _u32(d, 0)
+                if hashed and t == 27 and len(d) >= 1:
+                    sig.flags = d[0]
+                if t == 32 and len(sig.embedded) < _MAX_EMBEDDED:
+                    sig.embedded.append(bytes(d))
                 if t == 16 and len(d) == 8:
                     sig.issuer_id = _hex(d)
                 if t == 33 and len(d) > 1:

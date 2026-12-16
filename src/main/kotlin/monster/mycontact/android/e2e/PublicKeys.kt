@@ -142,7 +142,7 @@ object PublicKeys {
     }
 
     /** JavaScript's String.trim (its white space). */
-    private fun jsTrim(s: String): String = s.trim { it.isWhitespace() || it == ' ' || it == '﻿' }
+    private fun jsTrim(s: String): String = s.trim { it.isWhitespace() || it == ' ' || it == '\uFEFF' }
 
     // ------------------------------------------------------------------ OpenPGP packets
 
@@ -312,8 +312,20 @@ object PublicKeys {
         var expiry: Long? = null
         var issuerFp: String? = null
         var issuerId: String? = null
+        /** Signature expiration (subpacket 3, hashed): seconds after its creation; null or 0: none. */
+        var sigExpiry: Long? = null
+        /** Key flags (subpacket 27, hashed): the first octet; 0x02 = may sign data. null: none given. */
+        var flags: Int? = null
+        /** A subpacket marked critical that this client does not know (RFC 9580 §5.2.3.7: the signature is then not to be relied on). */
+        var criticalUnknown: Boolean = false
+        /** Embedded signatures (subpacket 32, either area): a signing subkey's back-signature is one (at most MAX_EMBEDDED kept). */
+        val embedded = ArrayList<ByteArray>()
         val hash: String? get() = hashId?.let { HASHES[it] ?: "Unknown $it" }
     }
+
+    /** Signature subpackets this client knows (RFC 9580 §5.2.3.7); a critical one outside this set makes a signature unusable. Notations (20) are not read, so a critical one counts as unknown. */
+    private val KNOWN_SUBPACKETS = setOf(2, 3, 4, 5, 6, 7, 9, 11, 12, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 39)
+    private const val MAX_EMBEDDED = 4
 
     fun signaturePacket(body: ByteArray): Sig? {
         if (body.isEmpty()) return null
@@ -350,9 +362,13 @@ object PublicKeys {
                     }
                     if (n < 1 || o + n > end) throw KeyException(INVALID, "subpacket")
                     val type = at(o) and 0x7f
+                    if ((at(o) and 0x80) != 0 && type !in KNOWN_SUBPACKETS) sig.criticalUnknown = true
                     val d = body.copyOfRange(o + 1, (o + n).toInt())
                     if (hashed && type == 2 && d.size == 4) sig.created = u32(d, 0)
                     if (hashed && type == 9 && d.size == 4) sig.expiry = u32(d, 0)
+                    if (hashed && type == 3 && d.size == 4) sig.sigExpiry = u32(d, 0)
+                    if (hashed && type == 27 && d.isNotEmpty()) sig.flags = d[0].toInt() and 0xff
+                    if (type == 32 && sig.embedded.size < MAX_EMBEDDED) sig.embedded.add(d)
                     if (type == 16 && d.size == 8) sig.issuerId = hex(d)
                     if (type == 33 && d.size > 1) sig.issuerFp = hex(d, 1, d.size)
                     o += n.toInt()

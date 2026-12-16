@@ -59,7 +59,7 @@ object Store {
 
     private fun openJson(c: Ctx, purpose: String, sealed: String, aad: ByteArray): JSONObject {
         val key = AccountKeys.derive(c.keys.accountKey, purpose)
-        return JSONObject(String(Aead.open(key, B64.dec(sealed), aad), Charsets.UTF_8))
+        return Json.parse(Aead.open(key, B64.dec(sealed), aad))
     }
 
     // ------------------------------------------------------------------ profile

@@ -15,7 +15,9 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-from monster_business import ApiError, FileMarks, MemoryMarks, MonsterBusiness, verify_webhook
+from datetime import datetime, timezone
+
+from monster_business import ApiError, FileMarks, MemoryMarks, MonsterBusiness, WebhookSeen, verify_webhook
 from monster_business.crypto import (_XWING_LABEL, Identity, _frame, _parts, aead_open, aead_seal, b64, derive, from_json, hkdf,
                                      hmac_sha256, seal_box, to_json, unb64, view_aad)
 from test_vectors import Stand, load
@@ -310,6 +312,38 @@ class Marks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             FileMarks(os.path.join(d, "state"))
             self.assertEqual(0o700, os.stat(os.path.join(d, "state")).st_mode & 0o777)
+
+
+class WebhookOnceAndNeverUnsigned(unittest.TestCase):
+    """Security review 2026-12-15, M19: an empty secret is refused; WebhookSeen takes each signed call once."""
+
+    def _call(self):
+        body = json.dumps({"type": "update", "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "n": os.urandom(4).hex()}).encode()
+        return body, hmac_sha256(b"s3cret", body).hex()
+
+    def test_empty_secret(self):
+        body = b'{"type":"update","at":"2026-12-15T10:00:00Z"}'
+        with self.assertRaises(ValueError):
+            verify_webhook("", body, hmac_sha256(b"", body).hex())
+        with self.assertRaises(ValueError):
+            WebhookSeen().verify("", body, hmac_sha256(b"", body).hex())
+
+    def test_each_call_once(self):
+        seen = WebhookSeen()
+        body, sig = self._call()
+        self.assertTrue(seen.verify("s3cret", body, sig))
+        self.assertFalse(seen.verify("s3cret", body, sig))  # the replay
+        self.assertTrue(verify_webhook("s3cret", body, sig))  # the plain check still takes it
+        other, other_sig = self._call()
+        self.assertTrue(seen.verify("s3cret", other, other_sig))
+        self.assertFalse(seen.verify("s3cret", other, sig))  # a wrong signature is not remembered either
+
+    def test_bounded(self):
+        seen = WebhookSeen(max_entries=3)
+        for _ in range(10):
+            body, sig = self._call()
+            self.assertTrue(seen.verify("s3cret", body, sig))
+        self.assertLessEqual(len(seen._seen), 3)
 
 
 if __name__ == "__main__":

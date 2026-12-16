@@ -1,0 +1,306 @@
+{
+ "comment": "Security review M17: what a key's own signatures must meet beyond verifying (creation time, expiration, critical subpackets, back-signatures of signing subkeys). Test keys built by dev/make_pgp_selfsig_vectors.py in the app repository for this file only (v4 Ed25519, never real keys). expect: verify(key, now) = userIds, subkeys (fingerprints, in the key's order), revoked, unchecked.",
+ "now": 1797400000,
+ "cases": [
+  {
+   "name": "signing subkey with a valid back-signature (unhashed, as gpg writes it): listed",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUwv8AAADBBBgWCgAJBQJqsTuAAhsCAGpfIAQZFgoABgUCarE7gAAKCRClRd1KZrLJAz7uAP928YRsGP4jR/WRqR9Y3swvfHZfj8WZDOawST6z5Gtj4QEAycvMN912r52UV2GbzAJtp2rqcDzcciEBmyy1vWU2kw8JEDkJMUsAWDVAyMABAJYTs0wNQHO6335ICce6phyw5297xCZ03KQ9SgXvzXO1AQCRr5JP1uv1664iUHDNgI3ZQ4AOxuyxW8dy44zu9T17Bs7/AAAAOARqsTuAEgorBgEEAZdVAQUBAQdA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9EDAQgHwv8AAABhBBgWCgAJBQJqsTuAAhsMAAoJEDkJMUsAWDVAeCoBANiaRoKF22sZLa9icxAYeS+hH02+bT/8/q41QSGF25NzAQCy6T11jadA3Cve6tDFui6Ai3VokcA0JSpZ6OOmg98HBg==",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "32A438AD57A2023C53B9E095A545DD4A66B2C903",
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "back-signature in the hashed part: listed",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUwv8AAADBBBgWCgBpBQJqsTuAAhsCXyAEGRYKAAYFAmqxO4AACgkQpUXdSmayyQM+7gD/dvGEbBj+I0f1kakfWN7ML3x2X4/FmQzmsEk+s+RrY+EBAMnLzDfddq+dlFdhm8wCbadq6nA83HIhAZsstb1lNpMPAAoJEDkJMUsAWDVAf9UA/2cCQiQD3YBD2nequBe/vy/okPoxiv+f4/Qbz83V0/PfAP9X1Ev2ewx+tsgovrKFq4Roh6ifQQuKyG5KFFW9v0y/Ds7/AAAAOARqsTuAEgorBgEEAZdVAQUBAQdA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9EDAQgHwv8AAABhBBgWCgAJBQJqsTuAAhsMAAoJEDkJMUsAWDVAeCoBANiaRoKF22sZLa9icxAYeS+hH02+bT/8/q41QSGF25NzAQCy6T11jadA3Cve6tDFui6Ai3VokcA0JSpZ6OOmg98HBg==",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "32A438AD57A2023C53B9E095A545DD4A66B2C903",
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "signing subkey without a back-signature: left out",
+   "note": "the binding itself verifies; without 0x19 the subkey's owner never agreed (someone else's signing subkey)",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUwv8AAABhBBgWCgAJBQJqsTuAAhsCAAoJEDkJMUsAWDVAyMABAJYTs0wNQHO6335ICce6phyw5297xCZ03KQ9SgXvzXO1AQCRr5JP1uv1664iUHDNgI3ZQ4AOxuyxW8dy44zu9T17Bs7/AAAAOARqsTuAEgorBgEEAZdVAQUBAQdA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9EDAQgHwv8AAABhBBgWCgAJBQJqsTuAAhsMAAoJEDkJMUsAWDVAeCoBANiaRoKF22sZLa9icxAYeS+hH02+bT/8/q41QSGF25NzAQCy6T11jadA3Cve6tDFui6Ai3VokcA0JSpZ6OOmg98HBg==",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "back-signature made by another key: left out",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUwv8AAADBBBgWCgAJBQJqsTuAAhsCAGpfIAQZFgoABgUCarE7gAAKCRBGI05VAWha4D7uAQCA15Tgggy59P56pCJiBNs0LYtlUXk166cqT8AldrcZ7AD/dYz05bZDW7H//pV1InhCKMVFX6Mlvxg4qQXfHALINQ4JEDkJMUsAWDVAyMABAJYTs0wNQHO6335ICce6phyw5297xCZ03KQ9SgXvzXO1AQCRr5JP1uv1664iUHDNgI3ZQ4AOxuyxW8dy44zu9T17Bs7/AAAAOARqsTuAEgorBgEEAZdVAQUBAQdA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9EDAQgHwv8AAABhBBgWCgAJBQJqsTuAAhsMAAoJEDkJMUsAWDVAeCoBANiaRoKF22sZLa9icxAYeS+hH02+bT/8/q41QSGF25NzAQCy6T11jadA3Cve6tDFui6Ai3VokcA0JSpZ6OOmg98HBg==",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "embedded signature of the wrong type (0x18 by the subkey): left out",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUwv8AAADBBBgWCgAJBQJqsTuAAhsCAGpfIAQYFgoABgUCarE7gAAKCRClRd1KZrLJA9aFAQDc7IabmcaK3QGcZBWojOLTTfzh/2uT3aK1X8skTzVAJgD9F8JWVdCtP3TSfxzwm8ImUdQmNs1eOzYOuD0Oe0erZgoJEDkJMUsAWDVAyMABAJYTs0wNQHO6335ICce6phyw5297xCZ03KQ9SgXvzXO1AQCRr5JP1uv1664iUHDNgI3ZQ4AOxuyxW8dy44zu9T17Bs7/AAAAOARqsTuAEgorBgEEAZdVAQUBAQdA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9EDAQgHwv8AAABhBBgWCgAJBQJqsTuAAhsMAAoJEDkJMUsAWDVAeCoBANiaRoKF22sZLa9icxAYeS+hH02+bT/8/q41QSGF25NzAQCy6T11jadA3Cve6tDFui6Ai3VokcA0JSpZ6OOmg98HBg==",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "back-signature that expired: left out",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUwv8AAADHBBgWCgAJBQJqsTuAAhsCAHBlIAQZFgoADAUCarE7gAUDACeNAAAKCRClRd1KZrLJA84eAQD8OYN+NLTsiTIde7iYwsvqhubwc/kdNMmZlYBtLA9coAEA4FEucRlcQyimR1Za2c0SKD6VdZmcgIvjnCiP6cBw1QwJEDkJMUsAWDVAyMABAJYTs0wNQHO6335ICce6phyw5297xCZ03KQ9SgXvzXO1AQCRr5JP1uv1664iUHDNgI3ZQ4AOxuyxW8dy44zu9T17Bs7/AAAAOARqsTuAEgorBgEEAZdVAQUBAQdA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9EDAQgHwv8AAABhBBgWCgAJBQJqsTuAAhsMAAoJEDkJMUsAWDVAeCoBANiaRoKF22sZLa9icxAYeS+hH02+bT/8/q41QSGF25NzAQCy6T11jadA3Cve6tDFui6Ai3VokcA0JSpZ6OOmg98HBg==",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "back-signature over another subkey (copied from another key): left out",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUwv8AAADBBBgWCgAJBQJqsTuAAhsCAGpfIAQZFgoABgUCarE7gAAKCRClRd1KZrLJA9wNAQDunyiONHkpQcYlKjOuK/q+VTfIUkeenxbo4coG5uAFEQEA4fUOoCHpbDE87kHIfK6DQ8qi0BXzqU2imi854x6UIwwJEDkJMUsAWDVAyMABAJYTs0wNQHO6335ICce6phyw5297xCZ03KQ9SgXvzXO1AQCRr5JP1uv1664iUHDNgI3ZQ4AOxuyxW8dy44zu9T17Bs7/AAAAOARqsTuAEgorBgEEAZdVAQUBAQdA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9EDAQgHwv8AAABhBBgWCgAJBQJqsTuAAhsMAAoJEDkJMUsAWDVAeCoBANiaRoKF22sZLa9icxAYeS+hH02+bT/8/q41QSGF25NzAQCy6T11jadA3Cve6tDFui6Ai3VokcA0JSpZ6OOmg98HBg==",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "subkey without key flags and without back-signature: listed (not said to sign)",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUwv8AAABeBBgWCgAGBQJqsTuAAAoJEDkJMUsAWDVA1oUA/RPMtMpw50zIc6UeVRk46VXiW+TeyVycrNriU8kz729FAQCLM5LF8bDa7iqMV0gLgx2y+bGxw/oMyhJQ3dwmgIQrBs7/AAAAOARqsTuAEgorBgEEAZdVAQUBAQdA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9EDAQgHwv8AAABhBBgWCgAJBQJqsTuAAhsMAAoJEDkJMUsAWDVAeCoBANiaRoKF22sZLa9icxAYeS+hH02+bT/8/q41QSGF25NzAQCy6T11jadA3Cve6tDFui6Ai3VokcA0JSpZ6OOmg98HBg==",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "32A438AD57A2023C53B9E095A545DD4A66B2C903",
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "expired certification: its user ID is not shown",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzf8AAAAdQmVhIEV4YW1wbGUgPGJlYUBleGFtcGxlLm9yZz7C/wAAAGQEExYKAAwFAmqxO4AFAwAnjQAACgkQOQkxSwBYNUAoggEA3zxuZmfYF+9DPyKgKQ9zVr8KMC8VTOAOiHz3CdGowGkA/RluzQIXsrXp1PyajqQub42BOE+W37zwaQAmGiHL0q4Dzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGEEGBYKAAkFAmqxO4ACGwwACgkQOQkxSwBYNUB4KgEA2JpGgoXbaxktr2JzEBh5L6EfTb5tP/z+rjVBIYXbk3MBALLpPXWNp0DcK97q0MW6LoCLdWiRwDQlKlno46aD3wcG",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "certification that expires later: shown",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzf8AAAAdQmVhIEV4YW1wbGUgPGJlYUBleGFtcGxlLm9yZz7C/wAAAGQEExYKAAwFAmqxO4AFAxLMAwAACgkQOQkxSwBYNUAn0QD/f0c5mTar/w9lCtm3HoO/2Ro1+3i66jZmojPiuqHSJRYA/j/SlSnnQl+eaN6mUsKaAF6iaEiHTS9YsRY4HtMFwKQJzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGEEGBYKAAkFAmqxO4ACGwwACgkQOQkxSwBYNUB4KgEA2JpGgoXbaxktr2JzEBh5L6EfTb5tP/z+rjVBIYXbk3MBALLpPXWNp0DcK97q0MW6LoCLdWiRwDQlKlno46aD3wcG",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>",
+     "Bea Example <bea@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "expired subkey binding: left out",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGcEGBYKAA8FAmqxO4ACGwwFAwAnjQAACgkQOQkxSwBYNUD43AD+KtOwSe3nj95gi7UvDEAdkub62aoatD6dMK4rjBvXJmkBAIh7VesgUwgyfy7TRafSnyzegeEw59rVBHUODfHy2BsI",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "certification with an unknown critical subpacket: ignored, not all signatures checked",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzf8AAAAdQmVhIEV4YW1wbGUgPGJlYUBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4AC5AEACgkQOQkxSwBYNUB0fAEA/odaD535mXf2L2GeLhNkaMfZO/7VVAetuhZFTaHk6ZQA/icE9BE71ygZxyz/hEIAhsivathVKwQY+TmoQD0MWeUIzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGEEGBYKAAkFAmqxO4ACGwwACgkQOQkxSwBYNUB4KgEA2JpGgoXbaxktr2JzEBh5L6EfTb5tP/z+rjVBIYXbk3MBALLpPXWNp0DcK97q0MW6LoCLdWiRwDQlKlno46aD3wcG",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": true
+   }
+  },
+  {
+   "name": "certification with a critical notation: ignored, not all signatures checked",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzf8AAAAdQmVhIEV4YW1wbGUgPGJlYUBleGFtcGxlLm9yZz7C/wAAAGwEExYKABQFAmqxO4ANlIAAAAAAAwABYUBiYwAKCRA5CTFLAFg1QFFdAP9zwitnXo5UQPWOpXBUDYEvb58rfFdyuo98JVL00b2fYAD/WNk2mJGXFGG8Tsu/imlbBRxIqjSMJLCNhiGNkhpsZgLO/wAAADgEarE7gBIKKwYBBAGXVQEFAQEHQO1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRAwEIB8L/AAAAYQQYFgoACQUCarE7gAIbDAAKCRA5CTFLAFg1QHgqAQDYmkaChdtrGS2vYnMQGHkvoR9Nvm0//P6uNUEhhduTcwEAsuk9dY2nQNwr3urQxbougIt1aJHANCUqWejjpoPfBwY=",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": true
+   }
+  },
+  {
+   "name": "unknown subpacket that is not critical, known ones marked critical: fine",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGQEExYKAAwFgmqxO4ACmwMCZAEACgkQOQkxSwBYNUBARgEA9rWe4wb+2HL98GUhmqUvMaE3egTYeE6WFKLXBIgNfqkBAMDIr6A6lcMis38zA5hTuR74K40TePag2AdIANebSswJzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGEEGBYKAAkFAmqxO4ACGwwACgkQOQkxSwBYNUB4KgEA2JpGgoXbaxktr2JzEBh5L6EfTb5tP/z+rjVBIYXbk3MBALLpPXWNp0DcK97q0MW6LoCLdWiRwDQlKlno46aD3wcG",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "certification dated in the future: ignored",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzf8AAAAdQmVhIEV4YW1wbGUgPGJlYUBleGFtcGxlLm9yZz7C/wAAAF4EExYKAAYFAmsvVMAACgkQOQkxSwBYNUCtNAD8D690Fj3eUc9bTHoSxGHJKG97sY/veZLWP+CoYIwP6IcBALB3pu5b0aRnW1/jiWJ59fck5zedYdXz1wiJ6LmE/zIJzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGEEGBYKAAkFAmqxO4ACGwwACgkQOQkxSwBYNUB4KgEA2JpGgoXbaxktr2JzEBh5L6EfTb5tP/z+rjVBIYXbk3MBALLpPXWNp0DcK97q0MW6LoCLdWiRwDQlKlno46aD3wcG",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "certification dated before the key's creation: ignored",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzf8AAAAdQmVhIEV4YW1wbGUgPGJlYUBleGFtcGxlLm9yZz7C/wAAAF4EExYKAAYFAmqkDIAACgkQOQkxSwBYNUBCHgEA9XTvBJnS52NlL7/SD4Eo5nTy+1UWFVYOlNSOY5LyxjMBAOUaYUlZ8j4E1WfYmmHjjj/gjaPnrNvyvBiQscfHDtYJzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGEEGBYKAAkFAmqxO4ACGwwACgkQOQkxSwBYNUB4KgEA2JpGgoXbaxktr2JzEBh5L6EfTb5tP/z+rjVBIYXbk3MBALLpPXWNp0DcK97q0MW6LoCLdWiRwDQlKlno46aD3wcG",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "certification without a creation time: ignored",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAGEEExYKAAkFAmqxO4ACGwMACgkQOQkxSwBYNUBE3AD9F2x21NUWZVAxuU5IwCPAMtcZVzaTeYgu6sYArHCcSroA/1U2UP4VWzs7dZJEkm6molSsvjAdheqI3uhCRzvKkzcGzf8AAAAdQmVhIEV4YW1wbGUgPGJlYUBleGFtcGxlLm9yZz7C/wAAAFsEExYKAAMCGwMACgkQOQkxSwBYNUAUDgEA6F+IJkazCaYJr7sa4IPQ/vJqsOW90tCd73iwJ8PEVbQA/iwcd3mFzeWNXzBSirHDKJRDjiwb56CSvWr694kMaCIFzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGEEGBYKAAkFAmqxO4ACGwwACgkQOQkxSwBYNUB4KgEA2JpGgoXbaxktr2JzEBh5L6EfTb5tP/z+rjVBIYXbk3MBALLpPXWNp0DcK97q0MW6LoCLdWiRwDQlKlno46aD3wcG",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "certification dated within a day of now and of the key's creation: counts (clocks differ)",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29czf8AAAAdQW5uIEV4YW1wbGUgPGFubkBleGFtcGxlLm9yZz7C/wAAAF4EExYKAAYFAmqxLXAACgkQOQkxSwBYNUDQHwEAh+AemFTV8+dDOhm2uWqzBYbytVV9HGomK3C+YgLDt50BAPPnOn4pIryGysTq4lHCl3bpRo4/u0jvoYLKQRS3M8kNzf8AAAAdQmVhIEV4YW1wbGUgPGJlYUBleGFtcGxlLm9yZz7C/wAAAF4EExYKAAYFAmsiM9AACgkQOQkxSwBYNUCmagEA81q04q1SWerwemXlcCqDbG+eDQQDk2s22zHhcikC1IcA/RAIOKA8Zdu4HSwip4ontA7UgKh/Cjl/GIL2JfBf5z8Gzv8AAAA4BGqxO4ASCisGAQQBl1UBBQEBB0DtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30QMBCAfC/wAAAGEEGBYKAAkFAmqxO4ACGwwACgkQOQkxSwBYNUB4KgEA2JpGgoXbaxktr2JzEBh5L6EfTb5tP/z+rjVBIYXbk3MBALLpPXWNp0DcK97q0MW6LoCLdWiRwDQlKlno46aD3wcG",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>",
+     "Bea Example <bea@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "gpg 2.4.9 key with an Ed25519 and an RSA signing subkey (back-signatures as gpg writes them): all listed",
+   "inputB64": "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",
+   "expect": {
+    "userIds": [
+     "T <t@example.org>"
+    ],
+    "subkeys": [
+     "E50E99B44EF470C956F8AFD8CD20F8D599A4780F",
+     "1461C7D8EF61C5CF33AA023B17831CC5628A239A",
+     "BF160B9C992568B9AE5ED7060F5D4653972EA2CA"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "the same key with the back-signatures removed: only the encryption subkey is listed",
+   "inputB64": "xv8AAAAzBGshsVYWCSsGAQQB2kcPAQEHQKwirKRfLK/oMfXERBmDWAqha50qkofkz1LN8vmIhgs+zf8AAAARVCA8dEBleGFtcGxlLm9yZz7C/wAAAJAEExYKADgWIQRBv9hfKWHnQkjPQfcFpkEdtMfhgwUCayGxVgIbAQULCQgHAgYVCgkICwIEFgIDAQIeAQIXgAAKCRAFpkEdtMfhg2aHAQD1WfjZCzUf1aNtbDIL9IwMo+xpusplQcYL7HDgtgndrgD/UX+tR0GaR7Kl9rV7LWrKX8B/HP8fT570uBIGq01npw/O/wAAADMEayGxVhYJKwYBBAHaRw8BAQdA+3A1GFS5ZV7tt6siX1cqEOfKjd7WSSNyQal8CN7EUYrC/wAAAG4EGBYKACAWIQRBv9hfKWHnQkjPQfcFpkEdtMfhgwUCayGxVgIbAgAARikA/iwlS9mIdJxa0H6Yc5p5PZL93dwd+LQIysIlEDA6XtNYAP9h6588UABUAY+aM1iSrlNcgShsJ/XuEI6da8jitI2KB87/AAABjQRrIbFWAQwAwhY32Q9jUob7Cjq60VRcVUO/n2zQ2EW3yfIMrK2D+4vIsJCApmroZWx0mkqCeSAvAyc54JrOx3G1lB2HuLMDmpmiX2XV2YdGewPDOtBWRfIE10Yc0k63zy6QCJ8BYPlQxCGT75e2PEI/n0E/7+KlWprCMQ4gjEDAS9EyA1gETWfA8FHR87OZD8KFgavB++imrLbkhSA2rADjWF53OuenSe7rctmgcCd6GaDKPPwQ8AsTahW39+mtFTAQ3tW1ntaGjAkLWqrhNwi5vL2IzzUXbz5pwFtgvK2vKu9IIoU6jIe+dBteuM0Thefkulb88lmdQeFCvb7TsctKkEJMbiRdnDtnzZYGcjkU+XafLqlGAAt4yY/tn/uENZ35Kft/O21KcU/7A5snAY0KX3XMzWRFWV8HZNn0xIF5V5o5oMmp9Wct+8ylGKYFRwhm31RJHfqOtvRi0wXWqrGHXIJ6ZpjIUKw61qcA8SXKS2FjBBJMbSIcxj7uIHugdL2HcD3lIZqfABEBAAHC/wAAAG4EGBYKACAWIQRBv9hfKWHnQkjPQfcFpkEdtMfhgwUCayGxVgIbAgAACngBAO6OpMRHYSfep1k3t1+dxjvWKKjMgHPwFL9gl4LAXDysAQDp6wh4EoG4RuR9iOQ0WktS8Yi1gxstkMcWPY45TxytAs7/AAAAOARrIbFWEgorBgEEAZdVAQUBAQdAX4QcY2I6NH8ZsbszgwyQhKCGOTFG1OXardw7JGoxeXMDAQgHwv8AAABuBBgWCgAgFiEEQb/YXylh50JIz0H3BaZBHbTH4YMFAmshsVYCGwwAAGyMAQCpXSE2kml2fLry3D3xYjd/P/M9c+TQ/kD6Zm6KzzmZSgEAuRiGShSE9MyJl3up+s7JaosxCK2RGS1MuMsIHVE0cg4=",
+   "expect": {
+    "userIds": [
+     "T <t@example.org>"
+    ],
+    "subkeys": [
+     "BF160B9C992568B9AE5ED7060F5D4653972EA2CA"
+    ],
+    "revoked": false,
+    "unchecked": false
+   }
+  },
+  {
+   "name": "key revocation dated in the future with an unknown critical subpacket: still revoked (read carefully)",
+   "inputB64": "xv8AAAAzBGqxO4AWCSsGAQQB2kcPAQEHQIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29cwv8AAABoBCAWCgAQBQJrL1TABh0DZ29uZQLkAQAKCRA5CTFLAFg1QDFVAP9S28EHiD+up6brTm7i5s9jWYto4j/UAnGQaN3kSt5ioQD/b7wf+pY2HGZum51Z4bBNNmP46M/WzNtWcWE2iRHfSA/N/wAAAB1Bbm4gRXhhbXBsZSA8YW5uQGV4YW1wbGUub3JnPsL/AAAAYQQTFgoACQUCarE7gAIbAwAKCRA5CTFLAFg1QETcAP0XbHbU1RZlUDG5TkjAI8Ay1xlXNpN5iC7qxgCscJxKugD/VTZQ/hVbOzt1kkSSbqaiVKy+MB2F6oje6EJHO8qTNwbO/wAAADgEarE7gBIKKwYBBAGXVQEFAQEHQO1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRAwEIB8L/AAAAYQQYFgoACQUCarE7gAIbDAAKCRA5CTFLAFg1QHgqAQDYmkaChdtrGS2vYnMQGHkvoR9Nvm0//P6uNUEhhduTcwEAsuk9dY2nQNwr3urQxbougIt1aJHANCUqWejjpoPfBwY=",
+   "expect": {
+    "userIds": [
+     "Ann Example <ann@example.org>"
+    ],
+    "subkeys": [
+     "FD491B172657D7FC8FA202CDC9377A7CA43CA816"
+    ],
+    "revoked": true,
+    "unchecked": false
+   }
+  }
+ ]
+}

@@ -9,11 +9,11 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from .crypto import (Identity, SecurityError, aead_open, attestation_level, b64, clean_vf, derive, fingerprint, from_json,
-                     hmac_sha256, seal_box, to_json, unb64, unb64url, view_aad)
+                     hmac_sha256, seal_box, to_json, unb64, unb64url, view_aad, well_formed)
 from .http import ApiError, Transport
 from .lists import Lists, entries, now_iso
 from .marks import FileMarks, default_state_dir
-from .withdrawals import MemoryState, next_state, withdrawn
+from .withdrawals import MemoryState, fingerprint as card_fingerprint, next_state, state_key, withdrawn
 
 log = logging.getLogger("monster_business")
 
@@ -75,7 +75,8 @@ class Field:
     type: name, company, mail, phone, address or birthday. entry: the answering entry of the contact ("n" for the name,
     else an entry's id), None if declined. level: the entry's level when the customer answered. status: "ok",
     "unverified" (below the level asked for) or "declined". verified: the level the entry has now, checked here
-    (0 none, 1 mail address confirmed by code, 2 German eID or the EU VAT register).
+    (0 none, 1 mail address confirmed by code, 2 German eID or the EU VAT register). level and status are what the
+    customer's client says; nobody else vouches for them: where a level matters, use verified.
     """
     type: str
     entry: str | None
@@ -93,6 +94,8 @@ class Customer:
 
     contact: the customer's current card (n name, m mails, p phones, a addresses, e events; sm, im, ba, pa, pk (public keys) when the
     customer shows them to your group), or None while it cannot be read (the customer's key changed and is not confirmed yet, or the view is not there).
+    request: the data request answered (one of your account: looked up). ref: its reference as the customer's answer
+    names it; the answer is signed by the customer only, so match it against your records before you attach the data.
     """
     user_id: str
     since: str | None
@@ -231,8 +234,9 @@ class MonsterBusiness:
         removed = self._notices(lst)
         result = Pull(now_iso(), self._customers(lst), removed)
         plain = result.to_json()
-        result.withdrawn = withdrawn(previous, plain)
-        result.state = next_state(previous, plain)
+        key = state_key(self._ak)
+        result.withdrawn = withdrawn(previous, plain, key)
+        result.state = next_state(previous, plain, key)
         if confirm:
             try:
                 self._save_state(result)
@@ -314,7 +318,7 @@ class MonsterBusiness:
 
     def _verify_key(self) -> bytes:
         if self._attestation_key is None:
-            r = json.loads(self.t.get("/api/verify/key"))
+            r = from_json(self.t.get("/api/verify/key"))
             bundle = unb64(r["bundle"])
             # pinned: the fingerprint in the same answer proves nothing
             if b64(fingerprint(bundle)) not in self._attestation_keys:
@@ -386,9 +390,15 @@ class MonsterBusiness:
                 opened = from_json(aead_open(unb64(g["k"]), unb64(view["data"]), view_aad(g["p"], g["kv"])))
                 contact = opened.get("c") if isinstance(opened, dict) and isinstance(opened.get("c"), dict) else None
                 if contact is not None:
-                    contact = merge_aliases(contact, g.get("pa"))
-            except Exception as x:  # noqa: BLE001
-                log.warning("A view does not open: %s", x)
+                    # what the caller gets can be encoded: a lone surrogate becomes U+FFFD
+                    contact = well_formed(merge_aliases(contact, g.get("pa")))
+                    # a card that cannot be walked or written (the withdrawal step, to_json) is unavailable, on its
+                    # own (security review 2026-12-15, M7)
+                    card_fingerprint(contact)
+                    to_json(contact)
+            except Exception as x:  # noqa: BLE001 - also RecursionError, UnicodeEncodeError
+                contact = None
+                log.warning("A view does not open: %s", type(x).__name__)
         dr = e.get("dr") if isinstance(e.get("dr"), dict) else {}
         c = Customer(str(e.get("o")), e.get("c"), dr.get("id"), dr.get("ref"), [], contact)
         for f in dr.get("f") or []:

@@ -13,18 +13,19 @@ on:
 permissions:
   contents: read
 jobs:
-  image:
+  # Gradle and the dependencies it downloads run here, with a read-only token and nothing to publish with (security
+  # review 2026-12-15, M10); the artifacts are checked against gradle/verification-metadata.xml.
+  build:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      attestations: write
+    outputs:
+      version: ${{ steps.jar.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # the Gradle wrapper jar must be one Gradle released (it runs with the workflow's token in reach)
+      # the Gradle wrapper jar must be one Gradle released
       - name: The Gradle wrapper jar is the one Gradle published (gradle/check-wrapper.sh)
         shell: bash
         run: sh gradle/check-wrapper.sh
@@ -33,13 +34,36 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Build and test the jar
+        id: jar
         run: |
           ./gradlew -q build
           VERSION=$(sed -n "s/^version = '\(.*\)'/\1/p" build.gradle)
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           mkdir ctx
           cp docker/Dockerfile LICENSE ctx/
           cp "build/libs/monster-business-$VERSION-all.jar" ctx/monster-business.jar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-context
+          path: ctx
+          if-no-files-found: error
+          retention-days: 1
+  # Only this job may write packages and sign the provenance; it runs no build tool, only Docker on the files above.
+  image:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-context
+          path: ctx
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0

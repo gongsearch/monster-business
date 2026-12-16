@@ -244,7 +244,7 @@ object Sharing {
             throw refuse(404, "invite_invalid")
         }
         val preview = Lists.parse(Aead.open(Tokens.invitePreviewKey(token), B64.dec(invite.getString("preview")), Tokens.inviteAad(token)))
-        return preview.optJSONObject("n")
+        return InboxRules.name(preview.opt("n")) // the inviter's own word: cleaned before it is shown
     }
 
     private class OpenInvite(val tokenHash: String, val invite: JSONObject, val preview: JSONObject, val content: JSONObject, val own: Boolean)
@@ -276,7 +276,7 @@ object Sharing {
         val list = Lists.load(c)
         val o = openInvite(c, list, body.opt("token"), body.optBoolean("bare"))
         val owner = o.invite.getString("owner")
-        return JSONObject().put("owner", owner).put("name", nameOf(o.preview.opt("n"))).put("photo", false).put("kind", o.invite.opt("kind"))
+        return JSONObject().put("owner", owner).put("name", nameOf(InboxRules.name(o.preview.opt("n")))).put("photo", false).put("kind", o.invite.opt("kind"))
             .put("approval", o.invite.optBoolean("approval")).put("own", o.own).put("connected", incoming(list, owner) != null)
             .put("pending", Lists.find(list, "sent", "o", owner) != null)
     }
@@ -304,7 +304,7 @@ object Sharing {
             Lists.update(c) { l ->
                 Lists.remove(l, "sent", "o", owner)
                 val sent = JSONObject().put("o", owner).put("c", created)
-                o.preview.opt("n")?.takeIf { it != JSONObject.NULL }?.let { sent.put("n", it) } // whom I asked, for my waiting requests
+                InboxRules.name(o.preview.opt("n"))?.let { sent.put("n", it) } // whom I asked (the invite's own word, cleaned), for my waiting requests
                 if (books != null) sent.put("b", Json.array(books))
                 shareBack?.let { sent.put("sg", it.record.optString("u")) } // the share-back offered: accepted with out_added (Lists)
                 l.getJSONArray("sent").put(sent)
@@ -333,7 +333,7 @@ object Sharing {
                 l.getJSONArray("in").put(entry)
             }
         }
-        shareBack?.let { shareWith(c, owner, it.record, nameOf(o.preview.opt("n"))) }
+        shareBack?.let { shareWith(c, owner, it.record, nameOf(InboxRules.name(o.preview.opt("n")))) }
         return JSONObject().put("state", "connected")
     }
 
@@ -424,7 +424,7 @@ object Sharing {
             val owner = s(entry.opt("o"))
             try {
                 val ob = owners[owner]?.takeIf { !it.changed }?.bundle
-                keysOf[m] = openMailboxKey(c, list, up, owner, ob)
+                keysOf[m] = Json.guarded { openMailboxKey(c, list, up, owner, ob) }
             } catch (e: Exception) {
                 Log.w(TAG, "A mailbox key does not open", e)
             }
@@ -446,11 +446,15 @@ object Sharing {
             var photo: JSONObject? = null
             if (key != null && view != null && view.optInt("keyVersion") == key.optInt("kv", 1)) {
                 try {
-                    val opened = Lists.parse(Aead.open(B64.dec(key.getString("k")), B64.dec(view.getString("data")),
-                        Tokens.viewAad(UUID.fromString(key.getString("p")), key.optInt("kv", 1))))
-                    // checked as the owner's own data is, but tolerantly: bad entries go, not the view (review 2026-12-15)
-                    contact = Contact.cleanReceived(Alias.merge(opened.optJSONObject("c"), key.optJSONObject("pa")))
-                    photo = opened.optJSONObject("ph")
+                    // Lists.parse refuses a view nested deeper than Json.MAX_DEPTH; guarded: an Error from one
+                    // view's data is that view's failure (security review 2026-12-15, M1)
+                    Json.guarded {
+                        val opened = Lists.parse(Aead.open(B64.dec(key.getString("k")), B64.dec(view.getString("data")),
+                            Tokens.viewAad(UUID.fromString(key.getString("p")), key.optInt("kv", 1))))
+                        // checked as the owner's own data is, but tolerantly: bad entries go, not the view (review 2026-12-15)
+                        contact = Contact.cleanReceived(Alias.merge(opened.optJSONObject("c"), key.optJSONObject("pa")))
+                        photo = opened.optJSONObject("ph")
+                    }
                 } catch (e: Exception) {
                     Log.w(TAG, "A view does not open", e)
                 }
@@ -490,8 +494,17 @@ object Sharing {
             r.put("books", x.entry.optJSONArray("b") ?: JSONArray())
             r
         }
-        val pending = Lists.arr(list, "req").map { e ->
-            JSONObject().put("requester", e.opt("r")).put("group", e.opt("g")).put("since", e.opt("c")).put("name", nameOf(e.opt("n")))
+        // each request with the fingerprint of the key an approval would be sealed to (§9), to compare before approving
+        val requests = Lists.arr(list, "req")
+        val askers = if (requests.isEmpty()) emptyMap() else try {
+            Lists.bundles(c, list, requests.map { s(it.opt("r")) })
+        } catch (e: Exception) {
+            emptyMap()
+        }
+        val pending = requests.map { e ->
+            val b = askers[s(e.opt("r"))]
+            JSONObject().put("requester", e.opt("r")).put("group", e.opt("g")).put("since", e.opt("c")).put("name", nameOf(InboxRules.name(e.opt("n"))))
+                .put("fingerprint", if (b != null) Lists.fingerprintText(b.fp) else "").put("changed", b?.changed == true)
         }
         // my own requests still waiting for the other's approval (no name for those sent before names were kept)
         val waiting = Lists.arr(list, "sent").map { e -> JSONObject().put("owner", e.opt("o")).put("since", e.opt("c")).put("name", nameOf(e.opt("n"))) }
@@ -842,7 +855,7 @@ object Sharing {
             var name: Any? = null
             Json.str(e, "name")?.ifEmpty { null }?.let { sealed ->
                 try {
-                    name = Lists.parse(Lists.openBox(c, list, "consent:${c.userId}", B64.dec(sealed)).opened.plaintext()).opt("n")?.takeIf { it != JSONObject.NULL }
+                    name = Json.guarded { Lists.parse(Lists.openBox(c, list, "consent:${c.userId}", B64.dec(sealed)).opened.plaintext()).opt("n")?.takeIf { it != JSONObject.NULL } }
                 } catch (x: Exception) {
                     // not readable: fall back to the current connection's name
                 }

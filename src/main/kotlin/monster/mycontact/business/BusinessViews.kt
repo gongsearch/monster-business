@@ -52,7 +52,7 @@ internal object BusinessViews {
             try {
                 val b = owners[owner] ?: throw SecurityException("the customer's key is not known")
                 if (b.changed) throw SecurityException("the customer's key changed and is not confirmed")
-                keys[m] = groupKey(c, list, m, up, b)
+                keys[m] = Json.guarded { groupKey(c, list, m, up, b) }
             } catch (e: Exception) {
                 Log.w(TAG, "A mailbox key does not open", e)
             }
@@ -69,8 +69,11 @@ internal object BusinessViews {
                 try {
                     val view = views.optJSONObject(key.view)
                     if (view != null && (view.opt("keyVersion") as? Number)?.let { it is Int && it == key.version } == true) {
-                        val opened = Lists.parse(Aead.open(key.key, B64.dec(view.getString("data")), Tokens.viewAad(UUID.fromString(key.view), key.version)))
-                        contact = opened.optJSONObject("c")?.let { merge(it, key.pa) }
+                        contact = Json.guarded {
+                            // Lists.parse refuses a view nested deeper than Json.MAX_DEPTH (M1, M7)
+                            val opened = Lists.parse(Aead.open(key.key, B64.dec(view.getString("data")), Tokens.viewAad(UUID.fromString(key.view), key.version)))
+                            opened.optJSONObject("c")?.let { merge(it, key.pa) }
+                        }
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "A view does not open", e)

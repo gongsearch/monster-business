@@ -8,8 +8,9 @@ import org.json.JSONObject
  *
  * @property type the field's type: name, company, mail, phone, address or birthday
  * @property entry the answering entry of [Customer.contact]: "n" for the name, an entry's id, or null (declined)
- * @property level the entry's level when the customer answered (0 none, 1 mail address confirmed by code, 2 German eID or the EU VAT register)
- * @property status "ok", "unverified" (below the level the request asked for) or "declined"
+ * @property level the entry's level when the customer answered, as the customer's client says (0 none, 1 mail address confirmed by code,
+ *   2 German eID or the EU VAT register); nobody else vouches for it: where a level matters, use [verified]
+ * @property status "ok", "unverified" (below the level the request asked for) or "declined", as the customer's client says
  * @property verified the level the entry has now, checked on this machine against the attestations it carries
  */
 class Field(val type: String, val entry: String?, val level: Int, val status: String, val verified: Int) {
@@ -21,7 +22,9 @@ class Field(val type: String, val entry: String?, val level: Int, val status: St
  *
  * @property userId the customer's account (stable; use it as the key in your systems)
  * @property since when the customer started sharing (ISO 8601)
- * @property request the data request answered, and [ref] its reference (your own, e.g. a customer number)
+ * @property request the data request answered (one of your account: looked up), and [ref] its reference (your own, e.g. a customer
+ *   number) as the customer's answer names it. The answer is signed by the customer only: the server does not check that the
+ *   reference is the one you handed out, so match it against your records before you attach the data to them
  * @property contact the customer's current card as JSON (n name, m mails, p phones, a addresses, e events; sm, im, ba,
  *   pa, pk when the customer shows them to the company's group), or null
  *   while it cannot be read (the customer's key changed and is not confirmed yet, or the view is not there)

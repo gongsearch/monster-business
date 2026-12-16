@@ -20,6 +20,9 @@ you use it with real customers.
 **Test vectors** are in `vectors/`:
 - `business-v1.json`: every step, plus a whole pull against a stand-in server;
 - `match-keys.json`: the match keys of attestations;
+- `inbox-vectors.json`: the inbox rules (§5.3): reading, cleaning, applying and capping, shared with the web portal
+  and the apps (written by the web portal's reference implementation);
+- `pgp-selfsig-vectors.json`: OpenPGP self-signatures (§8.2);
 - `check_vectors.py`: an independent check written from this document. It needs Python and pyca/cryptography.
 
 **Background:** references written "e2e-spec §x" point to the service's internal design document. This document
@@ -271,47 +274,78 @@ portal and the app drop `ob` entries as they convert them. A company client read
 
 Each inbox entry is a box with context `inbox:<company id>` holding an event, a JSON object with these fields:
 - `type`;
-- `f`: who claims to have sent it;
+- `f`: who claims to have sent it (a user id);
 - `i`: a random id;
 - `t`: the sender's time in milliseconds;
 - the type's own fields.
 
-**For each entry:**
-1. **Open** the box with your identity (and those in `oxk`, or `oid`). If it doesn't open, **drop** it: send its id in `applied`.
-2. **Find the sender's key:** `keys` for `f` (§5.4).
+Anyone with an account can post to any inbox, so everything in an entry is written by a stranger until proven
+otherwise. The rules are the same in every client (web portal, apps, proxy, this library). They are spelled out, with
+all 22 event types, in the library's `InboxRules.kt` (Python: `inboxrules.py`), and checked by
+`vectors/inbox-vectors.json` (§11). The summary:
+
+**For each entry, inside one guard** (in Java `catch (Throwable)`, so that a `StackOverflowError` is caught too). An
+entry that fails a step is **dropped**: send its id in `applied`. It never stops the other entries or the pull, and it
+is never kept for another try.
+1. **Open** the box with your identity (and those in `oxk`, or `oid`).
+2. **Read the plaintext:** 1 to 8192 bytes of valid UTF-8. **Before a JSON parser sees it**, count `[` and `{`
+   outside string literals: more than 16 open at once is dropped (parsers recurse; a deep text can end the process).
+   It must parse to a JSON **object**.
+3. **Clean it** (`clean`): `f` a UUID (used in lower case), `type` one of the 22 known names, `i` matching
+   `[A-Za-z0-9_-]{1,32}`, `t` a finite number. Per type, only the known fields are kept, each checked: ids are UUIDs,
+   times match `YYYY-MM-DDThh:mm:ss(.fraction)Z`, names and labels are text of at most 100 code points without control
+   and bidi characters. A required field that is missing or wrong drops the event. **An unknown type is dropped.**
+4. **Find the sender's key:** `keys` for `f` (§5.4).
    - Key changed and not confirmed: **leave** the entry in the inbox. Don't drop it, don't apply it.
-   - No key: **drop** the entry.
-3. **Check the signature** (§3.4) against the sender's bundle. Unsigned, or not by that key: **drop**.
-4. **Check freshness.** **Drop** the event (it is replayed or too old) unless all of these hold:
-   - `i` is a non-empty string;
-   - `t` is a number;
-   - `i` is not a key of `list.ev`;
-   - `t ≥ now − 180 days`;
-   - `t > list.evf`.
-5. **Apply** it by type (below). An event of a type a company client doesn't handle **stays** in the inbox: neither
-   apply nor drop it, so the web portal can apply it.
-6. **Remember** an applied event:
-   - `ev[i] = min(t, now)`;
-   - forget entries older than 180 days;
-   - if more than 1000 remain, drop the oldest and raise `evf` to the newest time dropped.
-   Then add its id to `applied`.
+   - The lookup failed for now (network, 5xx, 429): **leave** the sender's entries for the next time.
+   - No key: drop.
+5. **Check the signature** (§3.4) against the sender's bundle. Unsigned, or not by that key: drop.
+6. **Check freshness:** drop unless `i` is not a key of `list.ev`, `t ≥ now − 180 days` and `t > list.evf`.
+7. **Apply** it by type (below). The entry goes to `applied` whether the event changed the list or a rule dropped it.
+8. **Remember** it: `ev[i] = min(t, now)`; forget entries older than 180 days; if more than 1000 remain, drop the
+   oldest and raise `evf` to the newest time dropped.
+
+So only three kinds of entries stay in the inbox: a changed key, a sender lookup that failed for now, and a `shared`
+event whose data request could not be looked up for now (below).
+
+**Every client applies every type.** The web portal reads the same list, and an entry you delete is gone for it
+too: a client that knows only `shared` and `removed` must not delete the others unread. Use the libraries' rules, or
+port them and run the vectors.
 
 **The two event types of a company:**
 
 **`shared {m, o, c, dr}`:** a customer started sharing, or answered a data request again.
-- Only if `o` equals the verified sender; otherwise apply nothing, but count the event as applied.
-- If `in` has no entry with this `m`, add `{m, o, c, dr, b}`. Clean `dr` as described below, and set `b` from the auto
-  address books.
-- If `in` already has an entry with this `m` from the same sender, replace its `dr` with the cleaned new one.
+- Only if `o` equals the verified sender, **and only if you asked for it**. That is the case when one of these holds:
+  - `list.sent` has an entry with `o` = the sender (a request of yours to them);
+  - `list.out` has an entry with `r` = the sender (you share with them);
+  - `list.in` has an entry with `o` = the sender (they share with you already);
+  - the event has a `dr` whose `id` is a **data request of your account**.
+  Otherwise the event is dropped: a stranger cannot make themselves your customer.
+- **Whose data request it is:** `GET /api/business/request?id=<id>` (public) → `{"request": {"u": company id, …}}`.
+  It is yours if and only if `request.u` is your user id. Keep the answer per id. A 4xx other than 429 means it is
+  not yours. A network error, 5xx or 429 means you don't know yet: leave the events naming that id in the inbox.
+- If `in` has no entry with this `m`, add `{m, o, c, dr}`. `dr` is stored only if the request is yours, cleaned as
+  below. A sender with 4 entries already loses the first one. (`b` is set when the list is normalized, §5.2.)
+- If `in` already has an entry with this `m`, its `o` must be the sender; its `dr` is replaced if the new one is yours.
 
 **Cleaning `dr`:**
 - `id` must match `[A-Za-z0-9_-]{12,32}`; otherwise drop `dr`.
-- `ref`: a string of at most 64 characters, or absent.
-- `f`: at most 20 objects of the form `{t: ≤16 characters, e: null or ≤64 characters, l: integer, s: ≤16 characters}`.
+- `ref`: text of at most 64 code points, or absent.
+- `f`: at most 20 objects of the form `{t: ≤16, e: null or ≤64, l: integer 0 to 9 (else 0), s: ≤16}`.
+
+`ref`, `f` and with them `request`, `ref`, the fields' `l` and `s` in a pull's result are **what the customer's client
+says**, signed by the customer. Nobody else vouches for them: the server does not check that `ref` is the reference
+you gave, nor that a level was reached. Take `ref` as a hint for matching (and check it against what you sent out);
+for levels use `verified`, which the client computes itself from the attestations (§6).
 
 **`removed {m}`:** a customer stopped sharing.
 - Only if `in` has an entry with this `m` whose `o` is the sender.
-- Remove that entry, and add `{m, o, ref: dr.ref or null, c: now (ISO)}` to `nts`.
+- Remove that entry, and add `{m, o, ref: dr.ref or null, c: now (ISO)}` to `nts` (at most 1000 are kept).
+
+**What waits in the list stays small** (`tidy`, `fit`): after every open and before every write, the parts others can
+add to (`req`, `pbr`, `pbx`, `dlr`, and the account's open links `dli`, `pbi`) are cleaned again and capped, oldest
+first; and before sealing, a list whose JSON text is over 573,440 bytes loses `pbx`, then `pbr`, then `req` entries,
+oldest first. If it is still too long, the write fails (`list_full`) instead of sending what the server would refuse.
 
 ### 5.4 Keys of others and pinning
 
@@ -345,7 +379,9 @@ POST /api/v2/list/put  {"data": base64(Aead(derive(AK, "connections"), JSON(list
 On `rc: 5`, start over: get, open, merge, change and put again. Give up after 10 tries.
 
 **Keep every field you don't know**, with its value unchanged. Write the whole object back, not only the fields of
-§5.2.
+§5.2. Two things are not kept as they were: the pending parts are cleaned and capped (`tidy`, `fit`, §5.3), and a
+string with a lone surrogate (JSON can carry one as `\ud800`) is written with that escape again, as the web portal
+does: it must not make the list unwritable.
 
 **Load the list** like this:
 - Read it.
@@ -518,7 +554,7 @@ needed to notice a withdrawal, never the card itself:
 {"m": ["<ids>"], "p": ["<ids>"], "a": ["<ids>"], "e": ["<ids>"], "sm": ["<ids>"], "im": ["<ids>"], "ba": ["<ids>"], "pa": ["<ids>"],
  "pk": ["<ids>"], "lg": ["<ids>"], "bk": ["<ids>"], "tx": ["<ids>"], "rl": ["<ids>"], "wl": ["<ids>"], "sz": ["<ids>"],
  "o": ["<ids>"], "w": ["<ids>"], "cp": ["<ids>"], "rh": ["rh"], "aw": ["aw"],
- "n": ["<names>"], "al": {"<id>": "<address>"}, "v": {"<kind>": {"<id or name part>": "<hash>"}}, "y": ["<ids>"]}
+ "n": ["<names>"], "al": {"<id>": "<address>"}, "vk": {"<kind>": {"<id or name part>": "<hash>"}}, "y": ["<ids>"]}
 ```
 
 - `m`, `p`, `a`, `e`, `sm`, `im`, `ba`, `pa`, `pk`, `lg`, `bk`, `tx`, `rl`, `wl`, `sz`, `o`, `w`, `cp`: the `id`s of
@@ -532,13 +568,17 @@ needed to notice a withdrawal, never the card itself:
   the nickname and form of address the customer gives the company's group);
 - `al`: for each mail entry with `al` the integer 1, a non-empty string `id` and a non-empty string `a`: `id` → `a`
   (the first entry of an id counts). These addresses are kept because a replaced one must be reported;
-- `v`: a short hash of each value: per kind (a list name, `rh`, `aw`, or `n`) and id (or name part), the first 16
-  hex digits (lower case) of SHA-256 over the canonical JSON (§2) of the value. For an entry or `rh`/`aw` that is the
+- `vk`: a short keyed hash of each value: per kind (a list name, `rh`, `aw`, or `n`) and id (or name part), the first
+  16 hex digits (lower case) of HMAC-SHA256, under the **state key** = `derive(AK, "withdrawn-state")` (§2.2), over
+  the canonical JSON (§2) of the value. Keyed, because a plain hash of a phone number or a date of birth can be
+  guessed by anyone who reads the state file; the key is never stored with it. States written by library 1.7.0 have
+  plain SHA-256 hashes under `v` instead: compare such a fingerprint by its plain hashes once more, and write the
+  next state with `vk` only. For an entry or `rh`/`aw` that is the
   object without the keys `id t l pf al vf g gy` (its type, label, marks and attestations are not its value); for a
   name part its string. Only to notice a change; the value itself is never kept;
 - `y`: the ids of the `e` entries whose `d` starts with four digits and `-` (the date has a year), sorted;
-- empty parts are left out. A state written by library 1.6.0 or older has no `v` and `y`: nothing is then reported as
-  replaced or reduced, and the next state has them.
+- empty parts are left out. A state written by library 1.6.0 or older has no hashes and no `y`: nothing is then
+  reported as replaced or reduced, and the next state has them.
 
 Keep it with the rollback mark (§5.1), as private (mode 600) and written as safely (a new file moved over the old one).
 A damaged state fails closed: taking it as empty would skip the values withdrawn since.
@@ -555,7 +595,7 @@ A damaged state fails closed: taking it as empty would skip the values withdrawn
    - an id of `m` still there but with an address in the previous `al`: if the current entry's `a` differs from that
      address (a new individual address), → `{userId, kind: "m", id, reason: "replaced", address: the OLD address, at}`
      (and nothing more for this id);
-   - otherwise an id still there whose hash is in the previous `v` and differs now: an `e` id that is in the previous
+   - otherwise an id still there whose hash is in the previous `vk` (or `v`, see above) and differs now: an `e` id that is in the previous
      `y` but not in the current one (the year is hidden now) → `{userId, kind: "e", id, reason: "reduced", at}`; any
      other → `{userId, kind, id, reason: "replaced", at}` (without the value: delete the old one, keep the new one);
    - then each previous name part of `n` (order `g f m p s c lf nn ad pg pf pr ab`): missing now → `{userId, kind:
@@ -627,15 +667,20 @@ If the company set a webhook in the portal, the server calls it when something c
   with the secret's UTF-8 bytes.
 
 **Checking it:**
-1. Compare the signature in constant time.
-2. Refuse a body whose `at` is more than 10 minutes away from now.
-3. Then pull.
+1. Refuse to check with an **empty secret**: anyone can compute a signature made with it (the libraries raise an
+   error; a webhook without a secret is a configuration mistake, not an unsigned call to accept).
+2. Compare the signature in constant time.
+3. Refuse a body whose `at` is more than 10 minutes away from now.
+4. Then pull.
+
+A signed call can be sent again by whoever saw it while it is recent. That only triggers one more pull; to take each
+call once, remember the bodies of the last 10 minutes (`Webhooks.Seen`, Python `WebhookSeen`).
 
 The call carries no ids and no personal data. It is retried 3 times, and comes at most once per 10 seconds per company.
 
 ## 10. Routes
 
-All are `POST` with a JSON body, except `GET /api/verify/key`.
+All are `POST` with a JSON body, except `GET /api/verify/key` and `GET /api/business/request`.
 
 | Route | Use |
 |---|---|
@@ -646,6 +691,7 @@ All are `POST` with a JSON body, except `GET /api/verify/key`.
 | `/api/v2/account/data` | §7 |
 | `/api/v2/consent/add` | §7 |
 | `GET /api/verify/key` | §6 |
+| `GET /api/business/request?id=<id>` | §5.3: whose data request a `shared` event answers (public) |
 | `/api/account/logout` | ends the session (`/api/logout` is the same) |
 
 These are also open to API keys, but not used by the pull:
@@ -660,7 +706,8 @@ These are also open to API keys, but not used by the pull:
 - `keys` returns the requested bundles, with no rotations and no `gone`;
 - `sync` returns the upserts of the requested mailboxes;
 - `views/read` returns the requested views;
-- `consent/add` records its body.
+- `consent/add` records its body;
+- `GET /api/business/request?id=<id>` returns `scenario.server.requests[id]`, or 404.
 
 `BusinessVectorsTest.Stand` and `check_vectors.py` (class `Stand`) implement it in a few lines.
 
@@ -709,6 +756,14 @@ profiles with keys.
 
 The events carry `t` in the year 2100, so the vectors never become too old.
 
+`withdrawnKeyed` in the same file: the state with keyed hashes (§8.1): `accountKeyHex`, the `stateKeyHex` derived
+from it, and cases like those of `withdrawn` (a first pull, a replaced value, a state of the earlier form).
+
+`vectors/inbox-vectors.json`: `now` and `me` to use; `text[]` (`{in, max, out}`); `read[]` (a plaintext as `text`,
+`hex` or `repeat` = prefix + fill × count (+ then × count) + suffix, and the cleaned `event` or null); `apply[]`
+(`{team, requests, sender, list, event, cleaned, result, after}`: clean the event, then apply it for that sender with
+those data requests as yours); `tidy[]` (`{list, after}`). A port passes when every case gives the same JSON.
+
 **Not covered yet:** rotation chains (§5.4), earlier identities (`oxk`, `oid`; the shared conversion vector is in the web's test/e2e/oldkeys.test.js, the app's OldKeysTest and python/tests/test_oldkeys.py), the rollback mark, photos.
 
 ## 12. Security checklist
@@ -717,8 +772,13 @@ The events carry `t` in the year 2100, so the vectors never become too old.
 - **Signatures:** every signed box is checked against the **pinned** key of the claimed sender. Both halves of the
   signature must verify.
 - **Inbox events:**
+  - size and nesting are checked before a JSON parser sees an event; each entry has its own guard (§5.3);
   - an event speaks only for its sender (`o` or `m` checked against the sender);
-  - replays and old events are dropped (§5.3).
+  - `shared` only when you asked for it (a data request of **your** account, looked up); nothing a stranger sends
+    becomes a customer or stays in the list;
+  - replays and old events are dropped (§5.3);
+  - `ref` and the answered levels are the customer's claims (§5.3).
+- **Webhooks:** never checked with an empty secret (§9).
 - **Key changes:** without a valid rotation chain, a changed key is not used, and nothing waits on it silently.
 - **List:** the rollback mark is kept on disk; unknown fields are written back unchanged.
 - **Mailbox keys:** they must be signed by the customer (pinned key), not by your own identities.
@@ -784,6 +844,15 @@ The events carry `t` in the year 2100, so the vectors never become too old.
     and the name parts `lf nn ad pg pf pr ab`, and report a value changed under the same id (`replaced`) and a hidden
     year (`reduced`); the state gets `v` and `y` (§8.1). `business-v1.json`: the `withdrawn` section has three more
     cases and the new state fields in `next`.
+
+  - **Library 1.8.0** (security review of 2026-12-15, part 3: M1 to M27): the inbox rules (§5.3:
+    size and nesting caps before parsing, every field cleaned, `shared` only when asked for, every entry leaves the
+    inbox, the pending parts capped; `vectors/inbox-vectors.json`, shared with the web and the apps); JSON from others
+    is read with a nesting cap everywhere; the withdrawal state has keyed hashes (`vk`, §8.1; `withdrawnKeyed` in
+    `business-v1.json`); webhooks refuse an empty secret and can be taken once (`Webhooks.Seen`, `WebhookSeen`, §9);
+    OpenPGP self-signatures are read more strictly (§8.2; `pgp-selfsig-vectors.json`); the bridge answers `/health`
+    without the version to callers without the token and bounds its connections. `scenario.server.requests` is new in
+    `business-v1.json` (the stand-in's answer to `GET /api/business/request`).
 
 A change that breaks existing clients gets a new version of this document and of the vectors. New event types or
 list fields don't count as breaking: §5.3 and §5.5 already say what to do with unknown ones.
